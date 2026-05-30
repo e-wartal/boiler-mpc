@@ -1,0 +1,378 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, time as dtime
+import time
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+
+VALVE_ATTR_KEYS = ("valve_position", "position", "pi_heating_demand", "heating_demand", "occupied_heating_demand", "percentage")
+TEMP_ATTR_KEYS = ("current_temperature", "local_temperature", "temperature")
+
+
+@dataclass
+class RoomStatus:
+    name: str
+    available: bool
+    source: str | None = None
+    mode: str | None = None
+    day_start: str | None = None
+    night_start: str | None = None
+    current_c: float | None = None
+    target_c: float | None = None
+    predicted_if_boiler_on_c: float | None = None
+    predicted_if_boiler_off_c: float | None = None
+    prediction_delta_c: float | None = None
+    trv_target_c: float | None = None
+    trv_valve_percent: float | None = None
+    trv_open_enough: bool = True
+    heat_demand: bool = False
+    valve_only_demand: bool = False
+    too_hot_now: bool = False
+    too_hot_soon: bool = False
+    reason: str | None = None
+
+    def as_dict(self):
+        return self.__dict__
+
+
+def parse_hhmm(value: str) -> dtime:
+    hour, minute = value.split(":")
+    return dtime(int(hour), int(minute))
+
+
+def is_daytime(now: datetime, day_start: str, night_start: str) -> bool:
+    t = now.time()
+    ds = parse_hhmm(day_start)
+    ns = parse_hhmm(night_start)
+    if ds < ns:
+        return ds <= t < ns
+    return t >= ds or t < ns
+
+
+def as_float_state(state) -> float | None:
+    if state is None:
+        return None
+    try:
+        if state.state in (None, "unknown", "unavailable"):
+            return None
+        return float(state.state)
+    except (TypeError, ValueError):
+        return None
+
+
+def as_float_value(value) -> float | None:
+    try:
+        if value in (None, "unknown", "unavailable", ""):
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def attr_float(state, keys: tuple[str, ...]) -> float | None:
+    if state is None:
+        return None
+    for key in keys:
+        value = as_float_value(state.attributes.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def climate_target(state) -> float | None:
+    if state is None:
+        return None
+    for key in ("temperature", "target_temp_high", "target_temp_low", "occupied_heating_setpoint"):
+        value = as_float_value(state.attributes.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def hvac_action_demands_heat(state) -> bool:
+    if state is None:
+        return False
+    return (
+        state.attributes.get("hvac_action") == "heating"
+        or state.attributes.get("running_state") in ("heat", "heating", "heat_state_on")
+        or state.state in ("heat", "auto")
+    )
+
+
+def weather_factor(outdoor_c: float | None) -> float:
+    if outdoor_c is None:
+        return 1.0
+    if outdoor_c <= 0:
+        return 1.15
+    if outdoor_c <= 8:
+        return 1.0
+    if outdoor_c <= 12:
+        return 0.75
+    if outdoor_c <= 15:
+        return 0.55
+    return 0.35
+
+
+def predicted_temperature(current_c: float, outdoor_c: float | None, room: dict, boiler_on: bool, horizon_hours: float, weather_compensation: bool) -> float:
+    outside = outdoor_c if outdoor_c is not None else 8.0
+    cool_rate = float(room.get("cool_rate_c_per_hour_at_0c", 0.3))
+    heat_rate = float(room.get("heat_rate_c_per_hour", 0.8))
+    delta_factor = max(0.15, (current_c - outside) / max(1.0, current_c))
+    cooling = cool_rate * delta_factor * horizon_hours
+    heating = heat_rate * (weather_factor(outdoor_c) if weather_compensation else 1.0) * horizon_hours if boiler_on else 0.0
+    return current_c + heating - cooling
+
+
+class BoilerMpcController:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry):
+        self.hass = hass
+        self.entry = entry
+        self.last_change_ts = 0.0
+        self.last_command: bool | None = None
+        self.enabled = True
+        self.latest: dict = {"boiler_on": False, "wanted_on": False, "reason": "starting", "rooms": [], "active_demands": [], "enabled": True}
+
+    async def async_update(self) -> dict:
+        cfg = self.entry.options
+        now = datetime.now()
+        daytime = is_daytime(now, cfg["day_start"], cfg["night_start"])
+        horizon_hours = int(cfg["prediction_minutes"]) / 60.0
+        boiler_control = cfg["boiler_switch"]
+
+        boiler_state = self.hass.states.get(boiler_control)
+        boiler_is_on = self._boiler_entity_is_on(boiler_control, boiler_state)
+        outdoor_c = as_float_state(self.hass.states.get(cfg["outdoor_sensor"]))
+
+        if cfg.get("sync_trv_setpoints", True):
+            await self._sync_room_trv_setpoints(cfg, now)
+
+        statuses: list[RoomStatus] = []
+        demands: list[tuple[float, str]] = []
+        safety_overheat = False
+
+        for room in cfg["rooms"]:
+            status = self._evaluate_room(room, now, outdoor_c, horizon_hours, cfg)
+            statuses.append(status)
+
+            if status.too_hot_now:
+                safety_overheat = True
+
+            if status.heat_demand:
+                score = float(room.get("priority", 1.0))
+                if status.current_c is not None and status.target_c is not None:
+                    score *= max(0.1, status.target_c - status.current_c)
+                elif status.valve_only_demand:
+                    score *= 0.5
+                demands.append((score, status.name))
+
+        wanted_on = bool(demands) and not safety_overheat
+
+        if not self.enabled:
+            reason = "DISABLED: predictions only"
+            wanted_to_apply = False
+        elif safety_overheat:
+            reason = "OFF: overheat safety"
+            wanted_to_apply = False
+        elif demands:
+            demands.sort(reverse=True)
+            reason = f"ON: demand from {demands[0][1]}"
+            wanted_to_apply = True
+        else:
+            reason = "OFF: no room demand"
+            wanted_to_apply = False
+
+        actual_after, final_reason = await self._apply_boiler_state(boiler_control, wanted_to_apply, boiler_is_on, reason, cfg)
+        active_demands = [r.name for r in statuses if r.heat_demand]
+
+        self.latest = {
+            "last_update": now.isoformat(timespec="seconds"),
+            "mode": "day" if daytime else "night",
+            "outdoor_c": outdoor_c,
+            "boiler_on": actual_after,
+            "boiler_on_numeric": 1 if actual_after else 0,
+            "wanted_on": wanted_on,
+            "wanted_on_numeric": 1 if wanted_on else 0,
+            "applied_wanted_on": wanted_to_apply,
+            "reason": final_reason,
+            "active_demands": active_demands,
+            "rooms": [r.as_dict() for r in statuses],
+            "enabled": self.enabled,
+        }
+        return self.latest
+
+    def _evaluate_room(self, room: dict, now: datetime, outdoor_c: float | None, horizon_hours: float, cfg: dict) -> RoomStatus:
+        name = room["name"]
+
+        room_day_start = room.get("day_start") or cfg["day_start"]
+        room_night_start = room.get("night_start") or cfg["night_start"]
+        room_daytime = is_daytime(now, room_day_start, room_night_start)
+
+        target = float(room["day_target_c"] if room_daytime else room["night_target_c"])
+        temp_sensor = room.get("temperature_sensor") or None
+        trv_entity = room.get("trv_entity") or None
+        trv_valve_sensor = room.get("trv_valve_sensor") or None
+
+        temp_state = self.hass.states.get(temp_sensor) if temp_sensor else None
+        trv_state = self.hass.states.get(trv_entity) if trv_entity else None
+        valve_state = self.hass.states.get(trv_valve_sensor) if trv_valve_sensor else None
+
+        temp = as_float_state(temp_state)
+        source = "temperature_sensor" if temp is not None else None
+
+        if temp is None and trv_state is not None:
+            temp = attr_float(trv_state, TEMP_ATTR_KEYS)
+            if temp is not None:
+                source = "trv_temperature"
+
+        trv_target = climate_target(trv_state)
+        valve_pct = as_float_state(valve_state)
+        if valve_pct is None:
+            valve_pct = attr_float(trv_state, VALVE_ATTR_KEYS)
+        if valve_pct is not None and 0 <= valve_pct <= 1:
+            valve_pct *= 100
+
+        trv_open_enough = True
+        if valve_pct is not None:
+            trv_open_enough = valve_pct >= 20
+        if trv_target is not None and temp is not None:
+            trv_open_enough = trv_open_enough and temp < trv_target - 0.1
+
+        if temp is not None:
+            pred_on = predicted_temperature(temp, outdoor_c, room, True, horizon_hours, cfg["weather_compensation"])
+            pred_off = predicted_temperature(temp, outdoor_c, room, False, horizon_hours, cfg["weather_compensation"])
+            too_hot_now = temp >= target + float(cfg["safety_margin_c"])
+            too_hot_soon = pred_on >= target + 0.15
+            heat_demand = temp < target - 0.3 and pred_off < target - 0.1 and not too_hot_soon and trv_open_enough
+            return RoomStatus(name=name, available=True, source=source, mode="day" if room_daytime else "night", day_start=room_day_start, night_start=room_night_start, current_c=round(temp, 2), target_c=round(target, 2),
+                              predicted_if_boiler_on_c=round(pred_on, 2), predicted_if_boiler_off_c=round(pred_off, 2),
+                              prediction_delta_c=round(pred_on - pred_off, 2),
+                              trv_target_c=round(trv_target, 2) if trv_target is not None else None,
+                              trv_valve_percent=round(valve_pct, 1) if valve_pct is not None else None,
+                              trv_open_enough=trv_open_enough, heat_demand=heat_demand,
+                              valve_only_demand=False, too_hot_now=too_hot_now, too_hot_soon=too_hot_soon)
+
+        valve_only_demand = False
+        if valve_pct is not None:
+            valve_only_demand = valve_pct >= 30
+        elif trv_state is not None:
+            valve_only_demand = hvac_action_demands_heat(trv_state)
+
+        return RoomStatus(name=name, available=bool(trv_state or valve_state), source="valve_only" if valve_only_demand else "no_temperature",
+                          mode="day" if room_daytime else "night", day_start=room_day_start, night_start=room_night_start,
+                          current_c=None, target_c=round(target, 2), predicted_if_boiler_on_c=None, predicted_if_boiler_off_c=None,
+                          prediction_delta_c=None, trv_target_c=round(trv_target, 2) if trv_target is not None else None,
+                          trv_valve_percent=round(valve_pct, 1) if valve_pct is not None else None,
+                          trv_open_enough=True, heat_demand=valve_only_demand, valve_only_demand=valve_only_demand,
+                          too_hot_now=False, too_hot_soon=False,
+                          reason="valve-only room; no prediction/overheat safety" if valve_only_demand else "temperature unavailable")
+
+    async def _apply_boiler_state(self, boiler_control: str, wanted_on: bool, actual_on: bool, reason: str, cfg: dict):
+        now_ts = time.time()
+        elapsed = now_ts - self.last_change_ts if self.last_change_ts else 999999
+
+        if self.last_command is None or actual_on != self.last_command:
+            self.last_command = actual_on
+            self.last_change_ts = now_ts
+            elapsed = 0
+
+        min_off = int(cfg["min_off_seconds"])
+        min_on = int(cfg["min_on_seconds"])
+        max_on = int(cfg["max_on_seconds"])
+        final_reason = reason
+
+        if wanted_on != actual_on:
+            if wanted_on and elapsed < min_off:
+                wanted_on = False
+                final_reason = f"OFF: min off time, {int(min_off - elapsed)}s remaining"
+            elif not wanted_on and actual_on and elapsed < min_on:
+                wanted_on = True
+                final_reason = f"ON: min on time, {int(min_on - elapsed)}s remaining"
+
+        if actual_on and elapsed > max_on:
+            wanted_on = False
+            final_reason = "OFF: max on time reached"
+
+        if wanted_on != actual_on:
+            await self._set_boiler_entity(boiler_control, wanted_on, cfg)
+            self.last_command = wanted_on
+            self.last_change_ts = now_ts
+
+        return wanted_on, final_reason
+
+    def _boiler_entity_is_on(self, entity_id: str, state) -> bool:
+        if state is None:
+            return False
+        domain = entity_id.split(".", 1)[0]
+        if domain == "switch":
+            return state.state == "on"
+        if domain == "climate":
+            if state.attributes.get("hvac_action") == "heating":
+                return True
+            if state.attributes.get("running_state") in ("heat", "heating", "heat_state_on"):
+                return True
+            return state.state in ("heat", "auto")
+        return state.state == "on"
+
+    async def _set_boiler_entity(self, entity_id: str, turn_on: bool, cfg: dict) -> None:
+        domain = entity_id.split(".", 1)[0]
+        if domain == "switch":
+            await self.hass.services.async_call("switch", "turn_on" if turn_on else "turn_off", {"entity_id": entity_id}, blocking=False)
+            return
+        if domain == "climate":
+            # For Hive Local Thermostat / SLR1c climate entities:
+            # - ON: set high setpoint, then heat mode
+            # - OFF: set low setpoint, then off mode
+            # This prevents the Hive climate logic from blocking MPC heat demand
+            # because of its own stale/internal temperature.
+            setpoint = float(cfg.get("boiler_heat_setpoint_c", 30.0) if turn_on else cfg.get("boiler_off_setpoint_c", 5.0))
+
+            await self.hass.services.async_call(
+                "climate",
+                "set_temperature",
+                {
+                    "entity_id": entity_id,
+                    "temperature": setpoint,
+                },
+                blocking=False,
+            )
+
+            await self.hass.services.async_call(
+                "climate",
+                "set_hvac_mode",
+                {"entity_id": entity_id, "hvac_mode": "heat" if turn_on else "off"},
+                blocking=False,
+            )
+            return
+        raise ValueError(f"Unsupported boiler control entity domain: {domain}")
+
+    async def _sync_room_trv_setpoints(self, cfg: dict, now: datetime) -> None:
+        """Push each room's active target into its TRV.
+
+        Each room can define its own day_start/night_start.
+        If missing or empty, the global schedule is used.
+        """
+        for room in cfg.get("rooms", []):
+            trv_entity = room.get("trv_entity") or None
+            if not trv_entity:
+                continue
+
+            if not trv_entity.startswith("climate."):
+                continue
+
+            room_day_start = room.get("day_start") or cfg["day_start"]
+            room_night_start = room.get("night_start") or cfg["night_start"]
+            room_daytime = is_daytime(now, room_day_start, room_night_start)
+
+            target = float(room["day_target_c"] if room_daytime else room["night_target_c"])
+
+            await self.hass.services.async_call(
+                "climate",
+                "set_temperature",
+                {
+                    "entity_id": trv_entity,
+                    "temperature": target,
+                },
+                blocking=False,
+            )
