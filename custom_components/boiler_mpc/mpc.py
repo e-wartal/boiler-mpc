@@ -2,13 +2,28 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, time as dtime
+import logging
 import time
+
+from homeassistant.helpers.storage import Store
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 VALVE_ATTR_KEYS = ("valve_position", "position", "pi_heating_demand", "heating_demand", "occupied_heating_demand", "percentage")
 TEMP_ATTR_KEYS = ("current_temperature", "local_temperature", "temperature")
+
+_LOGGER = logging.getLogger(__name__)
+
+LEARNED_RATES_STORAGE_VERSION = 1
+LEARNED_RATES_STORAGE_KEY = "boiler_mpc_learned_rates"
+
+DEFAULT_HEAT_RATE_C_PER_HOUR = 0.8
+DEFAULT_COOL_RATE_C_PER_HOUR_AT_0C = 0.3
+MIN_LEARN_INTERVAL_SECONDS = 5 * 60
+MAX_LEARN_INTERVAL_SECONDS = 90 * 60
+MIN_TEMP_CHANGE_C = 0.03
+RATE_EMA_ALPHA = 0.18
 
 
 @dataclass
@@ -32,6 +47,10 @@ class RoomStatus:
     too_hot_now: bool = False
     too_hot_soon: bool = False
     reason: str | None = None
+    learned_heat_rate_c_per_hour: float | None = None
+    learned_cool_rate_c_per_hour_at_0c: float | None = None
+    heat_samples: int = 0
+    cool_samples: int = 0
 
     def as_dict(self):
         return self.__dict__
@@ -115,14 +134,123 @@ def weather_factor(outdoor_c: float | None) -> float:
     return 0.35
 
 
-def predicted_temperature(current_c: float, outdoor_c: float | None, room: dict, boiler_on: bool, horizon_hours: float, weather_compensation: bool) -> float:
+def outdoor_delta_factor(current_c: float, outdoor_c: float | None) -> float:
     outside = outdoor_c if outdoor_c is not None else 8.0
-    cool_rate = float(room.get("cool_rate_c_per_hour_at_0c", 0.3))
-    heat_rate = float(room.get("heat_rate_c_per_hour", 0.8))
-    delta_factor = max(0.15, (current_c - outside) / max(1.0, current_c))
-    cooling = cool_rate * delta_factor * horizon_hours
+    return max(0.15, (current_c - outside) / max(1.0, current_c))
+
+
+def predicted_temperature(
+    current_c: float,
+    outdoor_c: float | None,
+    rates: dict,
+    boiler_on: bool,
+    horizon_hours: float,
+    weather_compensation: bool,
+) -> float:
+    cool_rate = float(rates.get("cool_rate_c_per_hour_at_0c", DEFAULT_COOL_RATE_C_PER_HOUR_AT_0C))
+    heat_rate = float(rates.get("heat_rate_c_per_hour", DEFAULT_HEAT_RATE_C_PER_HOUR))
+    cooling = cool_rate * outdoor_delta_factor(current_c, outdoor_c) * horizon_hours
     heating = heat_rate * (weather_factor(outdoor_c) if weather_compensation else 1.0) * horizon_hours if boiler_on else 0.0
     return current_c + heating - cooling
+
+
+def clamp(value: float, min_value: float, max_value: float) -> float:
+    return max(min_value, min(max_value, value))
+
+
+@dataclass
+class LearnedRoomModel:
+    heat_rate_c_per_hour: float = DEFAULT_HEAT_RATE_C_PER_HOUR
+    cool_rate_c_per_hour_at_0c: float = DEFAULT_COOL_RATE_C_PER_HOUR_AT_0C
+    heat_samples: int = 0
+    cool_samples: int = 0
+    last_temp_c: float | None = None
+    last_outdoor_c: float | None = None
+    last_boiler_on: bool | None = None
+    last_ts: float | None = None
+    dirty: bool = False
+
+    def rates(self) -> dict:
+        return {
+            "heat_rate_c_per_hour": self.heat_rate_c_per_hour,
+            "cool_rate_c_per_hour_at_0c": self.cool_rate_c_per_hour_at_0c,
+        }
+
+    def to_storage(self) -> dict:
+        return {
+            "heat_rate_c_per_hour": round(self.heat_rate_c_per_hour, 4),
+            "cool_rate_c_per_hour_at_0c": round(self.cool_rate_c_per_hour_at_0c, 4),
+            "heat_samples": self.heat_samples,
+            "cool_samples": self.cool_samples,
+        }
+
+    @classmethod
+    def from_storage(cls, data: dict | None):
+        data = data or {}
+        return cls(
+            heat_rate_c_per_hour=clamp(as_float_value(data.get("heat_rate_c_per_hour")) or DEFAULT_HEAT_RATE_C_PER_HOUR, 0.1, 4.0),
+            cool_rate_c_per_hour_at_0c=clamp(as_float_value(data.get("cool_rate_c_per_hour_at_0c")) or DEFAULT_COOL_RATE_C_PER_HOUR_AT_0C, 0.03, 1.5),
+            heat_samples=max(0, int(data.get("heat_samples", 0))),
+            cool_samples=max(0, int(data.get("cool_samples", 0))),
+        )
+
+    def observe(self, temp_c: float, outdoor_c: float | None, boiler_on: bool, now_ts: float, weather_compensation: bool) -> None:
+        if self.last_temp_c is None or self.last_ts is None or self.last_boiler_on is None:
+            self._remember(temp_c, outdoor_c, boiler_on, now_ts)
+            return
+
+        dt_seconds = now_ts - self.last_ts
+        if dt_seconds < MIN_LEARN_INTERVAL_SECONDS:
+            # Keep the older sample so short Home Assistant update intervals
+            # can accumulate enough time for a reliable rate estimate.
+            return
+
+        if dt_seconds > MAX_LEARN_INTERVAL_SECONDS or self.last_boiler_on != boiler_on:
+            self._remember(temp_c, outdoor_c, boiler_on, now_ts)
+            return
+
+        dt_hours = dt_seconds / 3600.0
+        delta_c = temp_c - self.last_temp_c
+        avg_temp_c = (temp_c + self.last_temp_c) / 2.0
+        avg_outdoor_c = outdoor_c if outdoor_c is not None else self.last_outdoor_c
+        cool_per_hour = self.cool_rate_c_per_hour_at_0c * outdoor_delta_factor(avg_temp_c, avg_outdoor_c)
+
+        if boiler_on and delta_c > MIN_TEMP_CHANGE_C:
+            heat_per_hour = (delta_c / dt_hours) + cool_per_hour
+            if weather_compensation:
+                heat_per_hour = heat_per_hour / weather_factor(avg_outdoor_c)
+            self.heat_rate_c_per_hour = self._ema(
+                self.heat_rate_c_per_hour,
+                clamp(heat_per_hour, 0.1, 4.0),
+                self.heat_samples,
+            )
+            self.heat_samples += 1
+            self.dirty = True
+
+        elif not boiler_on and delta_c < -MIN_TEMP_CHANGE_C:
+            delta_factor = outdoor_delta_factor(avg_temp_c, avg_outdoor_c)
+            learned_cool = (-delta_c / dt_hours) / delta_factor
+            self.cool_rate_c_per_hour_at_0c = self._ema(
+                self.cool_rate_c_per_hour_at_0c,
+                clamp(learned_cool, 0.03, 1.5),
+                self.cool_samples,
+            )
+            self.cool_samples += 1
+            self.dirty = True
+
+        self._remember(temp_c, outdoor_c, boiler_on, now_ts)
+
+    def _remember(self, temp_c: float, outdoor_c: float | None, boiler_on: bool, now_ts: float) -> None:
+        self.last_temp_c = temp_c
+        self.last_outdoor_c = outdoor_c
+        self.last_boiler_on = boiler_on
+        self.last_ts = now_ts
+
+    @staticmethod
+    def _ema(previous: float, new_value: float, sample_count: int) -> float:
+        # First few samples adapt faster; afterwards use a stable EMA.
+        alpha = 1.0 / float(sample_count + 1) if sample_count < 4 else RATE_EMA_ALPHA
+        return previous + alpha * (new_value - previous)
 
 
 class BoilerMpcController:
@@ -133,8 +261,14 @@ class BoilerMpcController:
         self.last_command: bool | None = None
         self.enabled = True
         self.latest: dict = {"boiler_on": False, "wanted_on": False, "reason": "starting", "rooms": [], "active_demands": [], "enabled": True}
+        self._rate_store = Store(hass, LEARNED_RATES_STORAGE_VERSION, f"{LEARNED_RATES_STORAGE_KEY}_{entry.entry_id}")
+        self._rate_models: dict[str, LearnedRoomModel] = {}
+        self._rates_loaded = False
+        self._last_rate_save_ts = 0.0
 
     async def async_update(self) -> dict:
+        await self._async_load_rate_models()
+
         cfg = self.entry.options
         now = datetime.now()
         daytime = is_daytime(now, cfg["day_start"], cfg["night_start"])
@@ -185,6 +319,7 @@ class BoilerMpcController:
 
         actual_after, final_reason = await self._apply_boiler_state(boiler_control, wanted_to_apply, boiler_is_on, reason, cfg)
         active_demands = [r.name for r in statuses if r.heat_demand]
+        await self._async_save_rate_models_if_needed()
 
         self.latest = {
             "last_update": now.isoformat(timespec="seconds"),
@@ -240,8 +375,11 @@ class BoilerMpcController:
             trv_open_enough = trv_open_enough and temp < trv_target - 0.1
 
         if temp is not None:
-            pred_on = predicted_temperature(temp, outdoor_c, room, True, horizon_hours, cfg["weather_compensation"])
-            pred_off = predicted_temperature(temp, outdoor_c, room, False, horizon_hours, cfg["weather_compensation"])
+            model = self._rate_model(name)
+            model.observe(temp, outdoor_c, self._current_boiler_on(), time.time(), cfg["weather_compensation"])
+            rates = model.rates()
+            pred_on = predicted_temperature(temp, outdoor_c, rates, True, horizon_hours, cfg["weather_compensation"])
+            pred_off = predicted_temperature(temp, outdoor_c, rates, False, horizon_hours, cfg["weather_compensation"])
             too_hot_now = temp >= target + float(cfg["safety_margin_c"])
             too_hot_soon = pred_on >= target + 0.15
             heat_demand = temp < target - 0.3 and pred_off < target - 0.1 and not too_hot_soon and trv_open_enough
@@ -251,7 +389,10 @@ class BoilerMpcController:
                               trv_target_c=round(trv_target, 2) if trv_target is not None else None,
                               trv_valve_percent=round(valve_pct, 1) if valve_pct is not None else None,
                               trv_open_enough=trv_open_enough, heat_demand=heat_demand,
-                              valve_only_demand=False, too_hot_now=too_hot_now, too_hot_soon=too_hot_soon)
+                              valve_only_demand=False, too_hot_now=too_hot_now, too_hot_soon=too_hot_soon,
+                              learned_heat_rate_c_per_hour=round(model.heat_rate_c_per_hour, 3),
+                              learned_cool_rate_c_per_hour_at_0c=round(model.cool_rate_c_per_hour_at_0c, 3),
+                              heat_samples=model.heat_samples, cool_samples=model.cool_samples)
 
         valve_only_demand = False
         if valve_pct is not None:
@@ -267,6 +408,43 @@ class BoilerMpcController:
                           trv_open_enough=True, heat_demand=valve_only_demand, valve_only_demand=valve_only_demand,
                           too_hot_now=False, too_hot_soon=False,
                           reason="valve-only room; no prediction/overheat safety" if valve_only_demand else "temperature unavailable")
+
+
+    def _current_boiler_on(self) -> bool:
+        boiler_control = self.entry.options["boiler_switch"]
+        boiler_state = self.hass.states.get(boiler_control)
+        return self._boiler_entity_is_on(boiler_control, boiler_state)
+
+    def _rate_model(self, room_name: str) -> LearnedRoomModel:
+        if room_name not in self._rate_models:
+            self._rate_models[room_name] = LearnedRoomModel()
+        return self._rate_models[room_name]
+
+    async def _async_load_rate_models(self) -> None:
+        if self._rates_loaded:
+            return
+        self._rates_loaded = True
+        stored = await self._rate_store.async_load() or {}
+        if not isinstance(stored, dict):
+            stored = {}
+        self._rate_models = {name: LearnedRoomModel.from_storage(data) for name, data in stored.items() if isinstance(data, dict)}
+
+    async def _async_save_rate_models_if_needed(self) -> None:
+        now_ts = time.time()
+        dirty = any(model.dirty for model in self._rate_models.values())
+        if not dirty:
+            return
+        # Limit flash/disk writes. The values are still used immediately in memory.
+        if now_ts - self._last_rate_save_ts < 1800:
+            return
+        data = {name: model.to_storage() for name, model in self._rate_models.items()}
+        try:
+            await self._rate_store.async_save(data)
+            self._last_rate_save_ts = now_ts
+            for model in self._rate_models.values():
+                model.dirty = False
+        except Exception:
+            _LOGGER.exception("Failed to save learned Boiler MPC room rates")
 
     async def _apply_boiler_state(self, boiler_control: str, wanted_on: bool, actual_on: bool, reason: str, cfg: dict):
         now_ts = time.time()

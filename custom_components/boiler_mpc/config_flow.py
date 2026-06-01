@@ -19,8 +19,6 @@ DEFAULT_ROOMS = [
         "night_target_c": 17.0,
         "day_start": "",
         "night_start": "",
-        "heat_rate_c_per_hour": 1.1,
-        "cool_rate_c_per_hour_at_0c": 0.35,
         "priority": 1.0
     },
     {
@@ -32,8 +30,6 @@ DEFAULT_ROOMS = [
         "night_target_c": 17.0,
         "day_start": "",
         "night_start": "",
-        "heat_rate_c_per_hour": 0.8,
-        "cool_rate_c_per_hour_at_0c": 0.28,
         "priority": 1.0
     },
     {
@@ -45,8 +41,6 @@ DEFAULT_ROOMS = [
         "night_target_c": 17.0,
         "day_start": "",
         "night_start": "",
-        "heat_rate_c_per_hour": 0.8,
-        "cool_rate_c_per_hour_at_0c": 0.28,
         "priority": 0.7
     }
 ]
@@ -151,10 +145,8 @@ def validate_rooms(rooms):
 
     required = [
         "name",
-                "day_target_c",
+        "day_target_c",
         "night_target_c",
-        "heat_rate_c_per_hour",
-        "cool_rate_c_per_hour_at_0c",
         "priority",
     ]
 
