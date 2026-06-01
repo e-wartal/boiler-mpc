@@ -169,7 +169,15 @@ def validate_rooms(rooms):
         room.setdefault("temperature_sensor", "")
         room.setdefault("trv_entity", "")
         room.setdefault("trv_valve_sensor", "")
-        room.setdefault("trv_sync_enabled", True)
+
+        # TRV sync is inferred from trv_entity. Empty/missing TRV entity means
+        # the MPC will not control that room's TRV, even if an old config still
+        # contains trv_sync_enabled=true.
+        if not str(room.get("trv_entity") or "").strip():
+            room["trv_sync_enabled"] = False
+        else:
+            room.setdefault("trv_sync_enabled", True)
+
         room.setdefault("trv_min_setpoint_c", None)
         room.setdefault("trv_max_setpoint_c", None)
         validate_trv_setpoint_limits(room)

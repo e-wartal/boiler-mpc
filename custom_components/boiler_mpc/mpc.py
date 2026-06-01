@@ -29,6 +29,7 @@ RATE_EMA_ALPHA = 0.18
 LOW_CONFIDENCE_SAMPLES = 10
 HIGH_CONFIDENCE_SAMPLES = 50
 DEFAULT_SENSOR_STALE_SECONDS = 10800
+RATE_SAVE_MIN_INTERVAL_SECONDS = 5 * 60
 
 
 @dataclass
@@ -373,10 +374,14 @@ class LearnedRoomModel:
 
     @staticmethod
     def _update_stats(mean: float | None, m2: float, sample_count: int, value: float) -> tuple[float, float]:
-        if sample_count <= 1 or mean is None:
+        # sample_count is the number of samples before adding this value.
+        # Keep Welford statistics consistent so stddev survives restarts and
+        # confidence is based on real persisted sample counts.
+        if sample_count <= 0 or mean is None:
             return value, 0.0
+        new_count = sample_count + 1
         delta = value - mean
-        new_mean = mean + delta / sample_count
+        new_mean = mean + delta / new_count
         delta2 = value - new_mean
         return new_mean, m2 + delta * delta2
 
@@ -671,7 +676,9 @@ class BoilerMpcController:
         if not dirty:
             return
         # Limit flash/disk writes. The values are still used immediately in memory.
-        if now_ts - self._last_rate_save_ts < 1800:
+        # Five minutes keeps confidence/sample counters robust across Home Assistant
+        # restarts without writing on every coordinator refresh.
+        if now_ts - self._last_rate_save_ts < RATE_SAVE_MIN_INTERVAL_SECONDS:
             return
         data = {name: model.to_storage() for name, model in self._rate_models.items()}
         try:
@@ -838,11 +845,18 @@ class BoilerMpcController:
         and cannot override room-specific comfort limits.
         """
         for room in cfg.get("rooms", []):
+            trv_entity = (room.get("trv_entity") or "").strip()
+
+            # If no TRV entity is configured, TRV sync is automatically disabled.
+            # This avoids invalid combinations such as trv_entity="" with
+            # trv_sync_enabled=true and keeps room config simpler.
+            if not trv_entity:
+                continue
+
             if room.get("trv_sync_enabled", True) is False:
                 continue
 
-            trv_entity = room.get("trv_entity") or None
-            if not trv_entity or not trv_entity.startswith("climate."):
+            if not trv_entity.startswith("climate."):
                 continue
 
             trv_state = self.hass.states.get(trv_entity)
