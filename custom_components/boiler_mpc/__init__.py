@@ -1,17 +1,31 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.helpers.event import async_call_later, async_track_point_in_time
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
-from homeassistant.helpers.event import async_call_later
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, PLATFORMS, DEFAULT_SCAN_INTERVAL
 from .mpc import BoilerMpcController
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _next_aligned_update_time(interval_seconds: int) -> datetime:
+    """Return the next wall-clock aligned update time.
+
+    Example for 300 seconds: 12:00, 12:05, 12:10, 12:15...
+    """
+    interval_seconds = max(1, int(interval_seconds))
+    now = dt_util.now()
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    elapsed_seconds = int((now - midnight).total_seconds())
+    next_elapsed = ((elapsed_seconds // interval_seconds) + 1) * interval_seconds
+    return midnight + timedelta(seconds=next_elapsed)
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -37,14 +51,25 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     controller = BoilerMpcController(hass, entry)
+    sample_seconds = int(entry.options.get("sample_seconds", DEFAULT_SCAN_INTERVAL))
 
     coordinator = DataUpdateCoordinator(
         hass,
         _LOGGER,
         name=DOMAIN,
         update_method=controller.async_update,
-        update_interval=timedelta(seconds=entry.options.get("sample_seconds", DEFAULT_SCAN_INTERVAL)),
+        update_interval=None,
     )
+
+    async def _aligned_refresh(now: datetime) -> None:
+        await coordinator.async_request_refresh()
+        _schedule_next_aligned_refresh()
+
+    @callback
+    def _schedule_next_aligned_refresh() -> None:
+        next_run = _next_aligned_update_time(sample_seconds)
+        remove_listener = async_track_point_in_time(hass, _aligned_refresh, next_run)
+        entry.async_on_unload(remove_listener)
 
     await coordinator.async_config_entry_first_refresh()
 
@@ -53,6 +78,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "coordinator": coordinator,
     }
 
+    _schedule_next_aligned_refresh()
     _schedule_startup_refreshes(hass, entry, coordinator)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -61,13 +87,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 def _schedule_startup_refreshes(hass: HomeAssistant, entry: ConfigEntry, coordinator: DataUpdateCoordinator) -> None:
-    """Refresh immediately after startup grace instead of waiting for the normal scan interval.
-
-    The normal production update interval is often 300 seconds. Without this
-    helper, a 60 second startup grace can become up to a 6 minute wait after
-    Home Assistant restarts. We refresh when the grace period ends, then retry
-    a few times because MQTT/Zigbee entities can still be loading.
-    """
+    """Refresh after startup grace without changing the normal aligned schedule."""
     grace_seconds = max(0, int(entry.options.get("startup_grace_seconds", 60)))
     if grace_seconds <= 0:
         return

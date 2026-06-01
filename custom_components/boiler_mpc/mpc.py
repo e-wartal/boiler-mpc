@@ -541,7 +541,7 @@ class BoilerMpcController:
                 "wanted_on": False,
                 "wanted_on_numeric": 0,
                 "applied_wanted_on": False,
-                "reason": f"STARTING: waiting for entities, {format_hhmmss(remaining_s)} remaining",
+                "reason": "STARTING: waiting for entities",
                 "anti_cycle": anti_cycle,
                 "startup_safety_action": "waiting_startup_grace",
                 "startup_grace_remaining_s": remaining_s,
