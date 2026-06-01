@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time as dtime, timezone
+from datetime import datetime, time as dtime, timedelta, timezone
 import logging
 import math
 import time
@@ -166,6 +166,22 @@ def predicted_temperature(
 
 def clamp(value: float, min_value: float, max_value: float) -> float:
     return max(min_value, min(max_value, value))
+
+
+def format_hhmmss(seconds: float | int | None) -> str:
+    if seconds is None:
+        seconds = 0
+    total_seconds = max(0, int(seconds))
+    hours = total_seconds // 3600
+    minutes = (total_seconds % 3600) // 60
+    secs = total_seconds % 60
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def ts_to_local_iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts).isoformat(timespec="seconds")
 
 
 @dataclass
@@ -360,7 +376,7 @@ class BoilerMpcController:
         self.last_change_ts = 0.0
         self.last_command: bool | None = None
         self.enabled = True
-        self.latest: dict = {"boiler_on": False, "wanted_on": False, "reason": "starting", "rooms": [], "active_demands": [], "enabled": True}
+        self.latest: dict = {"boiler_on": False, "wanted_on": False, "reason": "starting", "rooms": [], "active_demands": [], "enabled": True, "anti_cycle": {}}
         self._rate_store = Store(hass, LEARNED_RATES_STORAGE_VERSION, f"{LEARNED_RATES_STORAGE_KEY}_{entry.entry_id}")
         self._rate_models: dict[str, LearnedRoomModel] = {}
         self._rates_loaded = False
@@ -417,7 +433,7 @@ class BoilerMpcController:
             reason = "OFF: no room demand"
             wanted_to_apply = False
 
-        actual_after, final_reason = await self._apply_boiler_state(boiler_control, wanted_to_apply, boiler_is_on, reason, cfg)
+        actual_after, final_reason, anti_cycle = await self._apply_boiler_state(boiler_control, wanted_to_apply, boiler_is_on, reason, cfg)
         active_demands = [r.name for r in statuses if r.heat_demand]
         await self._async_save_rate_models_if_needed()
 
@@ -431,6 +447,13 @@ class BoilerMpcController:
             "wanted_on_numeric": 1 if wanted_on else 0,
             "applied_wanted_on": wanted_to_apply,
             "reason": final_reason,
+            "anti_cycle": anti_cycle,
+            "anti_cycle_state": anti_cycle.get("state"),
+            "anti_cycle_block_reason": anti_cycle.get("block_reason"),
+            "min_on_remaining": anti_cycle.get("min_on_remaining"),
+            "min_off_remaining": anti_cycle.get("min_off_remaining"),
+            "boiler_state_duration": anti_cycle.get("boiler_state_duration"),
+            "next_allowed_change_at": anti_cycle.get("next_allowed_change_at"),
             "active_demands": active_demands,
             "rooms": [r.as_dict() for r in statuses],
             "enabled": self.enabled,
@@ -564,26 +587,64 @@ class BoilerMpcController:
         min_off = int(cfg["min_off_seconds"])
         min_on = int(cfg["min_on_seconds"])
         max_on = int(cfg["max_on_seconds"])
+
+        min_on_remaining_s = max(0, min_on - int(elapsed)) if actual_on else 0
+        min_off_remaining_s = max(0, min_off - int(elapsed)) if not actual_on else 0
+        max_on_remaining_s = max(0, max_on - int(elapsed)) if actual_on else 0
+
         final_reason = reason
+        block_reason = None
+        state = "free"
+        next_allowed_change_ts = None
 
         if wanted_on != actual_on:
             if wanted_on and elapsed < min_off:
                 wanted_on = False
-                final_reason = f"OFF: min off time, {int(min_off - elapsed)}s remaining"
+                block_reason = "min_off_time"
+                state = "blocked"
+                next_allowed_change_ts = self.last_change_ts + min_off
+                final_reason = f"OFF: min off time, {format_hhmmss(min_off_remaining_s)} remaining"
             elif not wanted_on and actual_on and elapsed < min_on:
                 wanted_on = True
-                final_reason = f"ON: min on time, {int(min_on - elapsed)}s remaining"
+                block_reason = "min_on_time"
+                state = "blocked"
+                next_allowed_change_ts = self.last_change_ts + min_on
+                final_reason = f"ON: min on time, {format_hhmmss(min_on_remaining_s)} remaining"
 
         if actual_on and elapsed > max_on:
             wanted_on = False
+            block_reason = "max_on_time"
+            state = "forced_off"
             final_reason = "OFF: max on time reached"
 
         if wanted_on != actual_on:
             await self._set_boiler_entity(boiler_control, wanted_on, cfg)
             self.last_command = wanted_on
             self.last_change_ts = now_ts
+            elapsed = 0
+            min_on_remaining_s = min_on if wanted_on else 0
+            min_off_remaining_s = min_off if not wanted_on else 0
+            max_on_remaining_s = max_on if wanted_on else 0
+            next_allowed_change_ts = self.last_change_ts + (min_on if wanted_on else min_off)
 
-        return wanted_on, final_reason
+        anti_cycle = {
+            "state": state,
+            "block_reason": block_reason,
+            "last_boiler_change": ts_to_local_iso(self.last_change_ts),
+            "boiler_state_duration_s": int(elapsed),
+            "boiler_state_duration": format_hhmmss(elapsed),
+            "min_on_remaining_s": min_on_remaining_s,
+            "min_on_remaining": format_hhmmss(min_on_remaining_s),
+            "min_off_remaining_s": min_off_remaining_s,
+            "min_off_remaining": format_hhmmss(min_off_remaining_s),
+            "max_on_remaining_s": max_on_remaining_s,
+            "max_on_remaining": format_hhmmss(max_on_remaining_s),
+            "next_allowed_change_at": ts_to_local_iso(next_allowed_change_ts),
+            "next_allowed_change_in_s": max(0, int(next_allowed_change_ts - now_ts)) if next_allowed_change_ts else 0,
+            "next_allowed_change_in": format_hhmmss(max(0, int(next_allowed_change_ts - now_ts))) if next_allowed_change_ts else "00:00:00",
+        }
+
+        return wanted_on, final_reason, anti_cycle
 
     def _boiler_entity_is_on(self, entity_id: str, state) -> bool:
         if state is None:

@@ -19,6 +19,35 @@ views:
               **Reason:** {{ state_attr('sensor.boiler_mpc_status', 'reason') }}
 
 
+              {% set ac = state_attr('sensor.boiler_mpc_status', 'anti_cycle') or {} %}
+
+              **Anti-cycle:** {{ ac.get('state', 'unknown') }}
+              {% if ac.get('block_reason') %}
+                / {{ ac.get('block_reason') }}
+              {% endif %}
+
+
+              **Boiler state duration:** {{ ac.get('boiler_state_duration', '00:00:00') }}
+
+
+              **Min ON remaining:** {{ ac.get('min_on_remaining', '00:00:00') }}
+
+
+              **Min OFF remaining:** {{ ac.get('min_off_remaining', '00:00:00') }}
+
+
+              **Max ON remaining:** {{ ac.get('max_on_remaining', '00:00:00') }}
+
+
+              **Next allowed change:** {{ ac.get('next_allowed_change_in', '00:00:00') }}
+              {% if ac.get('next_allowed_change_at') %}
+                ({{ ac.get('next_allowed_change_at') }})
+              {% endif %}
+
+
+              **Last boiler change:** {{ ac.get('last_boiler_change', 'unknown') }}
+
+
               **Mode:** {{ state_attr('sensor.boiler_mpc_status', 'mode') }}
 
 
