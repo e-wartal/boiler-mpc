@@ -186,10 +186,24 @@ def format_hhmmss(seconds: float | int | None) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
-def ts_to_local_iso(ts: float | None) -> str | None:
+def format_dashboard_datetime(dt_obj: datetime | None) -> str:
+    if dt_obj is None:
+        return "Unknown"
+
+    local_dt = dt_obj.astimezone() if dt_obj.tzinfo else dt_obj
+
+    return (
+        f"{local_dt.day} "
+        f"{local_dt.strftime('%B %Y')} "
+        f"at "
+        f"{local_dt.strftime('%H:%M:%S')}"
+    )
+
+
+def ts_to_local_iso(ts: float | None) -> str:
     if ts is None:
-        return None
-    return datetime.fromtimestamp(ts).isoformat(timespec="seconds")
+        return "Unknown"
+    return format_dashboard_datetime(datetime.fromtimestamp(ts))
 
 
 def state_age_seconds(state, now_utc: datetime) -> int | None:
@@ -273,7 +287,7 @@ def add_display_fields(data: dict) -> dict:
     data["stale_rooms_display"] = display_text(data.get("stale_rooms"))
     data["boiler_entity_state_display"] = display_text(data.get("boiler_entity_state"))
     data["boiler_entity_available_display"] = display_text(data.get("boiler_entity_available"))
-    data["last_update_display"] = display_text(data.get("last_update"))
+    data["last_update_display"] = data.get("last_update") or "Unknown"
     return data
 
 
@@ -529,7 +543,7 @@ class BoilerMpcController:
 
             actual_now = boiler_is_on if boiler_entity_available else None
             self.latest = {
-                "last_update": now.isoformat(timespec="seconds"),
+                "last_update": format_dashboard_datetime(now),
                 "mode": "day" if daytime else "night",
                 "outdoor_c": outdoor_c,
                 "boiler_on": actual_now,
@@ -664,7 +678,7 @@ class BoilerMpcController:
         await self._async_save_rate_models_if_needed()
 
         self.latest = {
-            "last_update": now.isoformat(timespec="seconds"),
+            "last_update": format_dashboard_datetime(now),
             "mode": "day" if daytime else "night",
             "outdoor_c": outdoor_c,
             "boiler_on": actual_after,
