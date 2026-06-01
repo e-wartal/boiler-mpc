@@ -143,6 +143,10 @@ views:
           height: 360
         legend:
           position: bottom
+        yaxis:
+          min: 14
+          max: 26
+          tickAmount: 5
       series:
       - entity: sensor.boiler_mpc_living_room_current
         name: Actual
@@ -165,6 +169,10 @@ views:
           height: 360
         legend:
           position: bottom
+        yaxis:
+          min: 14
+          max: 26
+          tickAmount: 5
       series:
       - entity: sensor.boiler_mpc_victoria_bedroom_current
         name: Actual
@@ -187,6 +195,10 @@ views:
           height: 360
         legend:
           position: bottom
+        yaxis:
+          min: 14
+          max: 26
+          tickAmount: 5
       series:
       - entity: sensor.boiler_mpc_master_bedroom_current
         name: Actual
@@ -209,6 +221,10 @@ views:
           height: 360
         legend:
           position: bottom
+        yaxis:
+          min: 14
+          max: 26
+          tickAmount: 5
       series:
       - entity: sensor.boiler_mpc_dressing_room_current
         name: Actual
