@@ -476,29 +476,40 @@ class BoilerMpcController:
 
         startup_safety_action = None
         if not self._startup_safety_checked:
-            self._startup_safety_checked = True
-            if not wanted_to_apply:
+            if wanted_to_apply:
+                # A verified heat demand exists, so normal MPC control will drive
+                # the boiler state. Mark the startup safety check complete.
+                self._startup_safety_checked = True
+                startup_safety_action = "not_needed_heat_demand"
+            elif state_is_available(boiler_state):
                 # Safety-first startup sync: after Home Assistant restart/reload,
                 # the physical relay/receiver can remain ON while the new MPC
                 # instance has no memory of the previous command. When there is
-                # no verified heat demand, send an explicit OFF command, but only
-                # after the boiler entity is actually available.
-                if state_is_available(boiler_state):
-                    if await self._set_boiler_entity(boiler_control, False, cfg, blocking=True):
-                        boiler_is_on = False
-                        self.last_command = False
-                        self.last_change_ts = time.time() - int(cfg["min_off_seconds"])
-                        startup_safety_action = "forced_off_no_demand"
-                        reason = "OFF: startup safety sync, no room demand"
+                # no verified heat demand, send an explicit OFF command.
+                if await self._set_boiler_entity(boiler_control, False, cfg, blocking=True):
+                    self._startup_safety_checked = True
+                    boiler_is_on = False
+                    self.last_command = False
+                    self.last_change_ts = time.time() - int(cfg["min_off_seconds"])
+                    startup_safety_action = "forced_off_no_demand"
+                    reason = "OFF: startup safety sync, no room demand"
                 else:
-                    startup_safety_action = "skipped_boiler_unavailable"
-                    reason = "OFF: startup safety sync skipped, boiler entity unavailable"
+                    # Keep retrying on later coordinator updates.
+                    startup_safety_action = "pending_boiler_unavailable"
+                    reason = "OFF: startup safety pending, boiler entity unavailable"
+            else:
+                # Do not mark startup safety complete. Hive/Zigbee climate
+                # entities can appear after the integration starts, so retry
+                # every update until the boiler entity is available.
+                startup_safety_action = "pending_boiler_unavailable"
+                reason = "OFF: startup safety pending, boiler entity unavailable"
 
         actual_after, final_reason, anti_cycle = await self._apply_boiler_state(boiler_control, wanted_to_apply, boiler_is_on, reason, cfg)
         if startup_safety_action:
             anti_cycle["startup_safety_action"] = startup_safety_action
             final_reason = reason
-        self._startup_safety_action = startup_safety_action
+        if startup_safety_action:
+            self._startup_safety_action = startup_safety_action
         active_demands = [r.name for r in statuses if r.heat_demand]
         stale_room_list = [r.name for r in statuses if r.sensor_stale]
         healthy_rooms = len([r for r in statuses if r.available and not r.sensor_stale])
