@@ -411,6 +411,8 @@ class BoilerMpcController:
         self._rate_models: dict[str, LearnedRoomModel] = {}
         self._rates_loaded = False
         self._last_rate_save_ts = 0.0
+        self._startup_safety_checked = False
+        self._startup_safety_action: str | None = None
 
     async def async_update(self) -> dict:
         await self._async_load_rate_models()
@@ -463,7 +465,27 @@ class BoilerMpcController:
             reason = "OFF: no room demand"
             wanted_to_apply = False
 
+        startup_safety_action = None
+        if not self._startup_safety_checked:
+            self._startup_safety_checked = True
+            if not wanted_to_apply:
+                # Safety-first startup sync: after Home Assistant restart/reload,
+                # the physical relay/receiver can remain ON while the new MPC
+                # instance has no memory of the previous command. When there is
+                # no verified heat demand, send an explicit OFF command even if
+                # Home Assistant currently reports the entity as OFF.
+                await self._set_boiler_entity(boiler_control, False, cfg, blocking=True)
+                boiler_is_on = False
+                self.last_command = False
+                self.last_change_ts = time.time() - int(cfg["min_off_seconds"])
+                startup_safety_action = "forced_off_no_demand"
+                reason = "OFF: startup safety sync, no room demand"
+
         actual_after, final_reason, anti_cycle = await self._apply_boiler_state(boiler_control, wanted_to_apply, boiler_is_on, reason, cfg)
+        if startup_safety_action:
+            anti_cycle["startup_safety_action"] = startup_safety_action
+            final_reason = reason
+        self._startup_safety_action = startup_safety_action
         active_demands = [r.name for r in statuses if r.heat_demand]
         stale_room_list = [r.name for r in statuses if r.sensor_stale]
         healthy_rooms = len([r for r in statuses if r.available and not r.sensor_stale])
@@ -482,6 +504,7 @@ class BoilerMpcController:
             "applied_wanted_on": wanted_to_apply,
             "reason": final_reason,
             "anti_cycle": anti_cycle,
+            "startup_safety_action": self._startup_safety_action or anti_cycle.get("startup_safety_action") or "none",
             "anti_cycle_state": anti_cycle.get("state"),
             "anti_cycle_block_reason": anti_cycle.get("block_reason"),
             "block_reason": anti_cycle.get("block_reason") or "none",
@@ -655,14 +678,20 @@ class BoilerMpcController:
         now_ts = time.time()
         elapsed = now_ts - self.last_change_ts if self.last_change_ts else 999999
 
-        if self.last_command is None or actual_on != self.last_command:
-            self.last_command = actual_on
-            self.last_change_ts = now_ts
-            elapsed = 0
-
         min_off = int(cfg["min_off_seconds"])
         min_on = int(cfg["min_on_seconds"])
         max_on = int(cfg["max_on_seconds"])
+
+        if self.last_command is None:
+            # On restart/reload we do not know when the physical boiler last
+            # changed state. Do not create a fake fresh min-on/min-off lockout.
+            self.last_command = actual_on
+            self.last_change_ts = now_ts - (min_on if actual_on else min_off)
+            elapsed = now_ts - self.last_change_ts
+        elif actual_on != self.last_command:
+            self.last_command = actual_on
+            self.last_change_ts = now_ts
+            elapsed = 0
 
         min_on_remaining_s = max(0, min_on - int(elapsed)) if actual_on else 0
         min_off_remaining_s = max(0, min_off - int(elapsed)) if not actual_on else 0
@@ -736,10 +765,10 @@ class BoilerMpcController:
             return state.state in ("heat", "auto")
         return state.state == "on"
 
-    async def _set_boiler_entity(self, entity_id: str, turn_on: bool, cfg: dict) -> None:
+    async def _set_boiler_entity(self, entity_id: str, turn_on: bool, cfg: dict, blocking: bool = False) -> None:
         domain = entity_id.split(".", 1)[0]
         if domain == "switch":
-            await self.hass.services.async_call("switch", "turn_on" if turn_on else "turn_off", {"entity_id": entity_id}, blocking=False)
+            await self.hass.services.async_call("switch", "turn_on" if turn_on else "turn_off", {"entity_id": entity_id}, blocking=blocking)
             return
         if domain == "climate":
             # For Hive Local Thermostat / SLR1c climate entities:
@@ -756,14 +785,14 @@ class BoilerMpcController:
                     "entity_id": entity_id,
                     "temperature": setpoint,
                 },
-                blocking=False,
+                blocking=blocking,
             )
 
             await self.hass.services.async_call(
                 "climate",
                 "set_hvac_mode",
                 {"entity_id": entity_id, "hvac_mode": "heat" if turn_on else "off"},
-                blocking=False,
+                blocking=blocking,
             )
             return
         raise ValueError(f"Unsupported boiler control entity domain: {domain}")
