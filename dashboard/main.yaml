@@ -12,11 +12,6 @@ views:
       title: Boiler MPC Status
       show_header_toggle: false
       entities:
-      - type: custom:template-entity-row
-        name: Sensors
-        icon: mdi:check-circle-outline
-        state: "{% set stale = state_attr('sensor.boiler_mpc_status', 'stale_room_list') %} {% if stale %}\n  Warning: {{\
-          \ stale | join(', ') }}\n{% else %}\n  OK\n{% endif %}"
       - type: section
         label: Status
       - entity: sensor.boiler_mpc_status

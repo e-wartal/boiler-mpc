@@ -220,6 +220,12 @@ class LearnedRoomModel:
     cool_rate_stddev_c_per_hour_at_0c: float | None = None
     last_heat_update: str | None = None
     last_cool_update: str | None = None
+    heat_rate_mean_c_per_hour: float | None = None
+    heat_rate_m2: float = 0.0
+    cool_rate_mean_c_per_hour_at_0c: float | None = None
+    cool_rate_m2: float = 0.0
+    last_heat_update_ts: float | None = None
+    last_cool_update_ts: float | None = None
     last_temp_c: float | None = None
     last_outdoor_c: float | None = None
     last_boiler_on: bool | None = None
@@ -478,10 +484,14 @@ class BoilerMpcController:
             "anti_cycle": anti_cycle,
             "anti_cycle_state": anti_cycle.get("state"),
             "anti_cycle_block_reason": anti_cycle.get("block_reason"),
+            "block_reason": anti_cycle.get("block_reason") or "none",
+            "last_boiler_change": anti_cycle.get("last_boiler_change"),
             "min_on_remaining": anti_cycle.get("min_on_remaining"),
             "min_off_remaining": anti_cycle.get("min_off_remaining"),
+            "max_on_remaining": anti_cycle.get("max_on_remaining"),
             "boiler_state_duration": anti_cycle.get("boiler_state_duration"),
             "next_allowed_change_at": anti_cycle.get("next_allowed_change_at"),
+            "next_allowed_change_in": anti_cycle.get("next_allowed_change_in"),
             "healthy_rooms": healthy_rooms,
             "stale_rooms": stale_rooms,
             "stale_room_list": stale_room_list,
