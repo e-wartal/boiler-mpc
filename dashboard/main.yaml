@@ -1,176 +1,225 @@
 views:
-  - title: Boiler MPC
-    path: boiler-mpc
-    icon: mdi:home-thermometer-outline
-    type: sections
-    max_columns: 2
-    sections:
-      - type: grid
-        column_span: 2
-        cards:
-          - type: markdown
-            content: >
-              ## Boiler MPC Status
-
-
-              **Boiler:** {{ states('sensor.boiler_mpc_status') }}
-
-
-              **Reason:** {{ state_attr('sensor.boiler_mpc_status', 'reason') }}
-
-
-              {% set ac = state_attr('sensor.boiler_mpc_status', 'anti_cycle') or {} %}
-
-              **Anti-cycle:** {{ ac.get('state', 'unknown') }}
-              {% if ac.get('block_reason') %}
-                / {{ ac.get('block_reason') }}
-              {% endif %}
-
-
-              **Boiler state duration:** {{ ac.get('boiler_state_duration', '00:00:00') }}
-
-
-              **Min ON remaining:** {{ ac.get('min_on_remaining', '00:00:00') }}
-
-
-              **Min OFF remaining:** {{ ac.get('min_off_remaining', '00:00:00') }}
-
-
-              **Max ON remaining:** {{ ac.get('max_on_remaining', '00:00:00') }}
-
-
-              **Next allowed change:** {{ ac.get('next_allowed_change_in', '00:00:00') }}
-              {% if ac.get('next_allowed_change_at') %}
-                ({{ ac.get('next_allowed_change_at') }})
-              {% endif %}
-
-
-              **Last boiler change:** {{ ac.get('last_boiler_change', 'unknown') }}
-
-
-              **Mode:** {{ state_attr('sensor.boiler_mpc_status', 'mode') }}
-
-
-              **Outdoor:** {{ states('sensor.outdoor_mpc_temperature') }} °C
-
-
-              **Demand rooms:** {% set rooms =
-              state_attr('sensor.boiler_mpc_status', 'active_demands') %}
-
-              {% if rooms %}
-                {{ rooms | join(', ') }}
-              {% else %}
-                None
-              {% endif %}
-
-
-              **Last update:** {{ state_attr('sensor.boiler_mpc_status',
-              'last_update') }}
-          - type: custom:apexcharts-card
-            header:
-              show: true
-              title: Boiler / MPC Demand
-              show_states: true
-            graph_span: 24h
-            apex_config:
-              chart:
-                height: 260
-              yaxis:
-                - min: 0
-                  max: 1
-                  tickAmount: 1
-            series:
-              - entity: sensor.boiler_mpc_boiler_numeric
-                name: Boiler ON
-                curve: stepline
-              - entity: sensor.boiler_mpc_wanted_numeric
-                name: MPC wants heat
-                curve: stepline
-      - type: grid
-        cards:
-          - type: custom:apexcharts-card
-            header:
-              show: true
-              title: Living Room
-              show_states: true
-            graph_span: 24h
-            apex_config:
-              chart:
-                height: 360
-              legend:
-                position: bottom
-            series:
-              - entity: sensor.boiler_mpc_living_room_current
-                name: Actual
-              - entity: sensor.boiler_mpc_living_room_target
-                name: Target
-                curve: stepline
-              - entity: sensor.boiler_mpc_living_room_prediction_if_off
-                name: Cooling prediction
-                curve: smooth
-      - type: grid
-        cards:
-          - type: custom:apexcharts-card
-            header:
-              show: true
-              title: Victoria Bedroom
-              show_states: true
-            graph_span: 24h
-            apex_config:
-              chart:
-                height: 360
-              legend:
-                position: bottom
-            series:
-              - entity: sensor.boiler_mpc_victoria_bedroom_current
-                name: Actual
-              - entity: sensor.boiler_mpc_victoria_bedroom_target
-                name: Target
-                curve: stepline
-              - entity: sensor.boiler_mpc_victoria_bedroom_prediction_if_off
-                name: Cooling prediction
-                curve: smooth
-      - type: grid
-        cards:
-          - type: custom:apexcharts-card
-            header:
-              show: true
-              title: Master Bedroom
-              show_states: true
-            graph_span: 24h
-            apex_config:
-              chart:
-                height: 360
-              legend:
-                position: bottom
-            series:
-              - entity: sensor.boiler_mpc_master_bedroom_current
-                name: Actual
-              - entity: sensor.boiler_mpc_master_bedroom_target
-                name: Target
-                curve: stepline
-              - entity: sensor.boiler_mpc_master_bedroom_prediction_if_off
-                name: Cooling prediction
-                curve: smooth
-      - type: grid
-        cards:
-          - type: custom:apexcharts-card
-            header:
-              show: true
-              title: Dressing Room
-              show_states: true
-            graph_span: 24h
-            apex_config:
-              chart:
-                height: 360
-              legend:
-                position: bottom
-            series:
-              - entity: sensor.boiler_mpc_dressing_room_current
-                name: Actual
-              - entity: sensor.boiler_mpc_dressing_room_target
-                name: Target
-                curve: stepline
-              - entity: sensor.boiler_mpc_dressing_room_prediction_if_off
-                name: Cooling prediction
-                curve: smooth
+- title: Boiler MPC
+  path: boiler-mpc
+  icon: mdi:home-thermometer-outline
+  type: sections
+  max_columns: 2
+  sections:
+  - type: grid
+    column_span: 2
+    cards:
+    - type: entities
+      title: Boiler MPC Status
+      show_header_toggle: false
+      entities:
+      - type: custom:template-entity-row
+        name: Sensors
+        icon: mdi:check-circle-outline
+        state: "{% set stale = state_attr('sensor.boiler_mpc_status', 'stale_room_list') %} {% if stale %}\n  Warning: {{\
+          \ stale | join(', ') }}\n{% else %}\n  OK\n{% endif %}"
+      - type: section
+        label: Status
+      - entity: sensor.boiler_mpc_status
+        name: Boiler
+        icon: mdi:fire
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: controller_health
+        name: Health
+        icon: mdi:heart-pulse
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: wanted_on
+        name: Wanted heat
+        icon: mdi:radiator
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: reason
+        name: Reason
+        icon: mdi:information-outline
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: mode
+        name: Mode
+        icon: mdi:theme-light-dark
+      - entity: sensor.boiler_mpc_outdoor_temperature
+        name: Outdoor
+        icon: mdi:thermometer
+      - type: section
+        label: Anti-cycle
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: anti_cycle_state
+        name: State
+        icon: mdi:timer-cog-outline
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: block_reason
+        name: Block reason
+        icon: mdi:block-helper
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: boiler_state_duration
+        name: Boiler state duration
+        icon: mdi:timer-outline
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: min_on_remaining
+        name: Min ON remaining
+        icon: mdi:timer-play-outline
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: min_off_remaining
+        name: Min OFF remaining
+        icon: mdi:timer-pause-outline
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: max_on_remaining
+        name: Max ON remaining
+        icon: mdi:timer-stop-outline
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: next_allowed_change_in
+        name: Next allowed change
+        icon: mdi:clock-outline
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: last_boiler_change
+        name: Last boiler change
+        icon: mdi:history
+      - type: section
+        label: Rooms
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: active_demands
+        name: Demand rooms
+        icon: mdi:home-thermometer
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: healthy_rooms
+        name: Healthy rooms
+        icon: mdi:home-check-outline
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: stale_room_list
+        name: Stale rooms
+        icon: mdi:home-alert-outline
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: last_update
+        name: Last update
+        icon: mdi:update
+    - type: custom:apexcharts-card
+      header:
+        show: true
+        title: Boiler / MPC Demand
+        show_states: true
+      graph_span: 24h
+      apex_config:
+        chart:
+          height: 260
+        yaxis:
+        - min: 0
+          max: 1
+          tickAmount: 1
+      series:
+      - entity: sensor.boiler_mpc_boiler_numeric
+        name: Boiler ON
+        curve: stepline
+      - entity: sensor.boiler_mpc_wanted_numeric
+        name: MPC wants heat
+        curve: stepline
+    - type: entities
+      title: Controller
+      show_header_toggle: false
+      entities:
+      - entity: switch.boiler_mpc_controller_enabled
+        name: Controller enabled
+  - type: grid
+    cards:
+    - type: custom:apexcharts-card
+      header:
+        show: true
+        title: Living Room
+        show_states: true
+      graph_span: 24h
+      apex_config:
+        chart:
+          height: 360
+        legend:
+          position: bottom
+      series:
+      - entity: sensor.boiler_mpc_living_room_current
+        name: Actual
+      - entity: sensor.boiler_mpc_living_room_target
+        name: Target
+        curve: stepline
+      - entity: sensor.boiler_mpc_living_room_prediction_if_off
+        name: Cooling prediction
+        curve: smooth
+  - type: grid
+    cards:
+    - type: custom:apexcharts-card
+      header:
+        show: true
+        title: Victoria Bedroom
+        show_states: true
+      graph_span: 24h
+      apex_config:
+        chart:
+          height: 360
+        legend:
+          position: bottom
+      series:
+      - entity: sensor.boiler_mpc_victoria_bedroom_current
+        name: Actual
+      - entity: sensor.boiler_mpc_victoria_bedroom_target
+        name: Target
+        curve: stepline
+      - entity: sensor.boiler_mpc_victoria_bedroom_prediction_if_off
+        name: Cooling prediction
+        curve: smooth
+  - type: grid
+    cards:
+    - type: custom:apexcharts-card
+      header:
+        show: true
+        title: Master Bedroom
+        show_states: true
+      graph_span: 24h
+      apex_config:
+        chart:
+          height: 360
+        legend:
+          position: bottom
+      series:
+      - entity: sensor.boiler_mpc_master_bedroom_current
+        name: Actual
+      - entity: sensor.boiler_mpc_master_bedroom_target
+        name: Target
+        curve: stepline
+      - entity: sensor.boiler_mpc_master_bedroom_prediction_if_off
+        name: Cooling prediction
+        curve: smooth
+  - type: grid
+    cards:
+    - type: custom:apexcharts-card
+      header:
+        show: true
+        title: Dressing Room
+        show_states: true
+      graph_span: 24h
+      apex_config:
+        chart:
+          height: 360
+        legend:
+          position: bottom
+      series:
+      - entity: sensor.boiler_mpc_dressing_room_current
+        name: Actual
+      - entity: sensor.boiler_mpc_dressing_room_target
+        name: Target
+        curve: stepline
+      - entity: sensor.boiler_mpc_dressing_room_prediction_if_off
+        name: Cooling prediction
+        curve: smooth

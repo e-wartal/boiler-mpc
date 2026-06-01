@@ -28,6 +28,7 @@ RATE_EMA_ALPHA = 0.18
 
 LOW_CONFIDENCE_SAMPLES = 10
 HIGH_CONFIDENCE_SAMPLES = 50
+DEFAULT_SENSOR_STALE_SECONDS = 3600
 
 
 @dataclass
@@ -61,6 +62,11 @@ class RoomStatus:
     cool_rate_stddev_c_per_hour_at_0c: float | None = None
     last_heat_update: str | None = None
     last_cool_update: str | None = None
+    sensor_age: str | None = None
+    sensor_age_s: int | None = None
+    sensor_stale: bool = False
+    sensor_status: str = "unknown"
+    last_temperature_update: str | None = None
 
     def as_dict(self):
         return self.__dict__
@@ -182,6 +188,24 @@ def ts_to_local_iso(ts: float | None) -> str | None:
     if ts is None:
         return None
     return datetime.fromtimestamp(ts).isoformat(timespec="seconds")
+
+
+def state_age_seconds(state, now_utc: datetime) -> int | None:
+    if state is None or state.last_updated is None:
+        return None
+    try:
+        last_updated = state.last_updated
+        if last_updated.tzinfo is None:
+            last_updated = last_updated.replace(tzinfo=timezone.utc)
+        return max(0, int((now_utc - last_updated).total_seconds()))
+    except Exception:
+        return None
+
+
+def state_last_updated_iso(state) -> str | None:
+    if state is None or state.last_updated is None:
+        return None
+    return state.last_updated.isoformat(timespec="seconds")
 
 
 @dataclass
@@ -435,6 +459,10 @@ class BoilerMpcController:
 
         actual_after, final_reason, anti_cycle = await self._apply_boiler_state(boiler_control, wanted_to_apply, boiler_is_on, reason, cfg)
         active_demands = [r.name for r in statuses if r.heat_demand]
+        stale_room_list = [r.name for r in statuses if r.sensor_stale]
+        healthy_rooms = len([r for r in statuses if r.available and not r.sensor_stale])
+        stale_rooms = len(stale_room_list)
+        controller_health = self._controller_health(statuses, stale_rooms)
         await self._async_save_rate_models_if_needed()
 
         self.latest = {
@@ -454,6 +482,10 @@ class BoilerMpcController:
             "min_off_remaining": anti_cycle.get("min_off_remaining"),
             "boiler_state_duration": anti_cycle.get("boiler_state_duration"),
             "next_allowed_change_at": anti_cycle.get("next_allowed_change_at"),
+            "healthy_rooms": healthy_rooms,
+            "stale_rooms": stale_rooms,
+            "stale_room_list": stale_room_list,
+            "controller_health": controller_health,
             "active_demands": active_demands,
             "rooms": [r.as_dict() for r in statuses],
             "enabled": self.enabled,
@@ -478,11 +510,21 @@ class BoilerMpcController:
 
         temp = as_float_state(temp_state)
         source = "temperature_sensor" if temp is not None else None
+        temp_source_state = temp_state if temp is not None else None
 
         if temp is None and trv_state is not None:
             temp = attr_float(trv_state, TEMP_ATTR_KEYS)
             if temp is not None:
                 source = "trv_temperature"
+                temp_source_state = trv_state
+
+        now_utc = datetime.now(timezone.utc)
+        stale_limit_s = int(cfg.get("sensor_stale_seconds", DEFAULT_SENSOR_STALE_SECONDS))
+        temp_age_s = state_age_seconds(temp_source_state, now_utc) if temp is not None else None
+        sensor_stale = bool(temp is not None and temp_age_s is not None and temp_age_s > stale_limit_s)
+        sensor_age = format_hhmmss(temp_age_s) if temp_age_s is not None else None
+        sensor_status = "stale" if sensor_stale else ("ok" if temp is not None else "missing")
+        last_temperature_update = state_last_updated_iso(temp_source_state) if temp_source_state is not None else None
 
         trv_target = climate_target(trv_state)
         valve_pct = as_float_state(valve_state)
@@ -497,7 +539,7 @@ class BoilerMpcController:
         if trv_target is not None and temp is not None:
             trv_open_enough = trv_open_enough and temp < trv_target - 0.1
 
-        if temp is not None:
+        if temp is not None and not sensor_stale:
             model = self._rate_model(name)
             model.observe(temp, outdoor_c, self._current_boiler_on(), time.time(), cfg["weather_compensation"])
             rates = model.rates()
@@ -521,7 +563,10 @@ class BoilerMpcController:
                               heat_rate_stddev_c_per_hour=round(model.heat_stddev(), 3) if model.heat_stddev() is not None else None,
                               cool_rate_stddev_c_per_hour_at_0c=round(model.cool_stddev(), 3) if model.cool_stddev() is not None else None,
                               last_heat_update=model.last_heat_update_iso(),
-                              last_cool_update=model.last_cool_update_iso())
+                              last_cool_update=model.last_cool_update_iso(),
+                              sensor_age=sensor_age, sensor_age_s=temp_age_s,
+                              sensor_stale=False, sensor_status=sensor_status,
+                              last_temperature_update=last_temperature_update)
 
         valve_only_demand = False
         if valve_pct is not None:
@@ -529,15 +574,35 @@ class BoilerMpcController:
         elif trv_state is not None:
             valve_only_demand = hvac_action_demands_heat(trv_state)
 
-        return RoomStatus(name=name, available=bool(trv_state or valve_state), source="valve_only" if valve_only_demand else "no_temperature",
+        fallback_source = "stale_temperature" if sensor_stale else ("valve_only" if valve_only_demand else "no_temperature")
+        fallback_reason = "temperature sensor stale; prediction and learning disabled" if sensor_stale else ("valve-only room; no prediction/overheat safety" if valve_only_demand else "temperature unavailable")
+
+        return RoomStatus(name=name, available=bool(trv_state or valve_state), source=fallback_source,
                           mode="day" if room_daytime else "night", day_start=room_day_start, night_start=room_night_start,
-                          current_c=None, target_c=round(target, 2), predicted_if_boiler_on_c=None, predicted_if_boiler_off_c=None,
+                          current_c=round(temp, 2) if temp is not None else None, target_c=round(target, 2), predicted_if_boiler_on_c=None, predicted_if_boiler_off_c=None,
                           prediction_delta_c=None, trv_target_c=round(trv_target, 2) if trv_target is not None else None,
                           trv_valve_percent=round(valve_pct, 1) if valve_pct is not None else None,
                           trv_open_enough=True, heat_demand=valve_only_demand, valve_only_demand=valve_only_demand,
                           too_hot_now=False, too_hot_soon=False,
-                          reason="valve-only room; no prediction/overheat safety" if valve_only_demand else "temperature unavailable")
+                          reason=fallback_reason,
+                          sensor_age=sensor_age, sensor_age_s=temp_age_s,
+                          sensor_stale=sensor_stale, sensor_status=sensor_status,
+                          last_temperature_update=last_temperature_update)
 
+    @staticmethod
+    def _controller_health(statuses: list[RoomStatus], stale_rooms: int) -> str:
+        total_rooms = len(statuses)
+        if total_rooms and stale_rooms > total_rooms / 2:
+            return "degraded"
+        if stale_rooms:
+            return "warning"
+        if any(
+            r.heat_learning_confidence == "low" or r.cool_learning_confidence == "low"
+            for r in statuses
+            if r.available and not r.sensor_stale
+        ):
+            return "learning"
+        return "healthy"
 
     def _current_boiler_on(self) -> bool:
         boiler_control = self.entry.options["boiler_switch"]
