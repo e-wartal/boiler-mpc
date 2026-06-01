@@ -18,9 +18,7 @@
           "max_on_seconds": "Maximum continuous ON seconds",
           "safety_margin_c": "Overheat safety margin \u00b0C",
           "weather_compensation": "Use weather compensation",
-          "sync_trv_setpoints": "Sync room TRV setpoints for protection",
-          "boiler_heat_setpoint_c": "Climate boiler ON setpoint \u00b0C",
-          "boiler_off_setpoint_c": "Climate boiler OFF setpoint \u00b0C"
+          "sync_trv_setpoints": "Sync room TRV setpoints for protection"
         }
       }
     },
@@ -47,9 +45,7 @@
           "max_on_seconds": "Maximum continuous ON seconds",
           "safety_margin_c": "Overheat safety margin \u00b0C",
           "weather_compensation": "Use weather compensation",
-          "sync_trv_setpoints": "Sync room TRV setpoints for protection",
-          "boiler_heat_setpoint_c": "Climate boiler ON setpoint \u00b0C",
-          "boiler_off_setpoint_c": "Climate boiler OFF setpoint \u00b0C"
+          "sync_trv_setpoints": "Sync room TRV setpoints for protection"
         }
       }
     },

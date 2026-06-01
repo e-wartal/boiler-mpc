@@ -30,6 +30,12 @@ LOW_CONFIDENCE_SAMPLES = 10
 HIGH_CONFIDENCE_SAMPLES = 50
 DEFAULT_SENSOR_STALE_SECONDS = 10800
 
+CLIMATE_BOILER_OFF_SETPOINT_C = 5.0
+CLIMATE_BOILER_MIN_HEAT_SETPOINT_C = 18.0
+CLIMATE_BOILER_MAX_HEAT_SETPOINT_C = 24.0
+CLIMATE_BOILER_TARGET_BOOST_C = 1.0
+CLIMATE_BOILER_MAX_DEFICIT_BOOST_C = 1.0
+
 
 @dataclass
 class RoomStatus:
@@ -465,6 +471,8 @@ class BoilerMpcController:
             reason = "OFF: no room demand"
             wanted_to_apply = False
 
+        dynamic_boiler_setpoint_c = self._dynamic_boiler_heat_setpoint(statuses) if wanted_to_apply else None
+
         startup_safety_action = None
         if not self._startup_safety_checked:
             self._startup_safety_checked = True
@@ -474,14 +482,14 @@ class BoilerMpcController:
                 # instance has no memory of the previous command. When there is
                 # no verified heat demand, send an explicit OFF command even if
                 # Home Assistant currently reports the entity as OFF.
-                await self._set_boiler_entity(boiler_control, False, cfg, blocking=True)
+                await self._set_boiler_entity(boiler_control, False, cfg, None, blocking=True)
                 boiler_is_on = False
                 self.last_command = False
                 self.last_change_ts = time.time() - int(cfg["min_off_seconds"])
                 startup_safety_action = "forced_off_no_demand"
                 reason = "OFF: startup safety sync, no room demand"
 
-        actual_after, final_reason, anti_cycle = await self._apply_boiler_state(boiler_control, wanted_to_apply, boiler_is_on, reason, cfg)
+        actual_after, final_reason, anti_cycle = await self._apply_boiler_state(boiler_control, wanted_to_apply, boiler_is_on, reason, cfg, dynamic_boiler_setpoint_c)
         if startup_safety_action:
             anti_cycle["startup_safety_action"] = startup_safety_action
             final_reason = reason
@@ -502,6 +510,8 @@ class BoilerMpcController:
             "wanted_on": wanted_on,
             "wanted_on_numeric": 1 if wanted_on else 0,
             "applied_wanted_on": wanted_to_apply,
+            "dynamic_boiler_heat_setpoint_c": dynamic_boiler_setpoint_c,
+            "climate_boiler_off_setpoint_c": CLIMATE_BOILER_OFF_SETPOINT_C,
             "reason": final_reason,
             "anti_cycle": anti_cycle,
             "startup_safety_action": self._startup_safety_action or anti_cycle.get("startup_safety_action") or "none",
@@ -674,7 +684,7 @@ class BoilerMpcController:
         except Exception:
             _LOGGER.exception("Failed to save learned Boiler MPC room rates")
 
-    async def _apply_boiler_state(self, boiler_control: str, wanted_on: bool, actual_on: bool, reason: str, cfg: dict):
+    async def _apply_boiler_state(self, boiler_control: str, wanted_on: bool, actual_on: bool, reason: str, cfg: dict, dynamic_boiler_setpoint_c: float | None):
         now_ts = time.time()
         elapsed = now_ts - self.last_change_ts if self.last_change_ts else 999999
 
@@ -723,7 +733,7 @@ class BoilerMpcController:
             final_reason = "OFF: max on time reached"
 
         if wanted_on != actual_on:
-            await self._set_boiler_entity(boiler_control, wanted_on, cfg)
+            await self._set_boiler_entity(boiler_control, wanted_on, cfg, dynamic_boiler_setpoint_c)
             self.last_command = wanted_on
             self.last_change_ts = now_ts
             elapsed = 0
@@ -751,6 +761,35 @@ class BoilerMpcController:
 
         return wanted_on, final_reason, anti_cycle
 
+    def _dynamic_boiler_heat_setpoint(self, statuses: list[RoomStatus]) -> float:
+        """Calculate a safe climate setpoint for boiler receiver entities.
+
+        For climate-based boiler controls, this setpoint is only used to make
+        the receiver request heat. It should follow the room targets instead of
+        using a fixed, excessive value such as 30 °C.
+        """
+        demand_rooms = [
+            status for status in statuses
+            if status.heat_demand and status.target_c is not None and not status.sensor_stale
+        ]
+
+        if not demand_rooms:
+            return CLIMATE_BOILER_MIN_HEAT_SETPOINT_C
+
+        highest_target = max(float(status.target_c) for status in demand_rooms)
+        largest_deficit = max(
+            max(0.0, float(status.target_c) - float(status.current_c))
+            for status in demand_rooms
+            if status.current_c is not None
+        ) if any(status.current_c is not None for status in demand_rooms) else 0.0
+
+        setpoint = highest_target + CLIMATE_BOILER_TARGET_BOOST_C + min(
+            CLIMATE_BOILER_MAX_DEFICIT_BOOST_C,
+            largest_deficit * 0.5,
+        )
+        setpoint = max(CLIMATE_BOILER_MIN_HEAT_SETPOINT_C, min(CLIMATE_BOILER_MAX_HEAT_SETPOINT_C, setpoint))
+        return round(setpoint * 2.0) / 2.0
+
     def _boiler_entity_is_on(self, entity_id: str, state) -> bool:
         if state is None:
             return False
@@ -771,18 +810,18 @@ class BoilerMpcController:
             return False
         return state.state == "on"
 
-    async def _set_boiler_entity(self, entity_id: str, turn_on: bool, cfg: dict, blocking: bool = False) -> None:
+    async def _set_boiler_entity(self, entity_id: str, turn_on: bool, cfg: dict, heat_setpoint_c: float | None, blocking: bool = False) -> None:
         domain = entity_id.split(".", 1)[0]
         if domain == "switch":
             await self.hass.services.async_call("switch", "turn_on" if turn_on else "turn_off", {"entity_id": entity_id}, blocking=blocking)
             return
         if domain == "climate":
             # For Hive Local Thermostat / SLR1c climate entities:
-            # - ON: set high setpoint, then heat mode
-            # - OFF: set low setpoint, then off mode
-            # This prevents the Hive climate logic from blocking MPC heat demand
-            # because of its own stale/internal temperature.
-            setpoint = float(cfg.get("boiler_heat_setpoint_c", 30.0) if turn_on else cfg.get("boiler_off_setpoint_c", 5.0))
+            # - ON: set a dynamic setpoint based on active room targets
+            # - OFF: set a fixed frost-protection setpoint, then off mode
+            # This avoids the old fixed 30 °C setpoint while still making the
+            # climate receiver request heat when the MPC has verified demand.
+            setpoint = float(heat_setpoint_c if turn_on and heat_setpoint_c is not None else CLIMATE_BOILER_OFF_SETPOINT_C)
 
             await self.hass.services.async_call(
                 "climate",
