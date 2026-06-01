@@ -159,7 +159,7 @@ views:
         name: Target
         curve: stepline
       - entity: sensor.boiler_mpc_living_room_prediction_if_off
-        name: Cooling prediction
+        name: Prediction
         curve: smooth
   - type: grid
     cards:
@@ -185,7 +185,7 @@ views:
         name: Target
         curve: stepline
       - entity: sensor.boiler_mpc_victoria_bedroom_prediction_if_off
-        name: Cooling prediction
+        name: Prediction
         curve: smooth
   - type: grid
     cards:
@@ -211,7 +211,7 @@ views:
         name: Target
         curve: stepline
       - entity: sensor.boiler_mpc_master_bedroom_prediction_if_off
-        name: Cooling prediction
+        name: Prediction
         curve: smooth
   - type: grid
     cards:
@@ -237,5 +237,5 @@ views:
         name: Target
         curve: stepline
       - entity: sensor.boiler_mpc_dressing_room_prediction_if_off
-        name: Cooling prediction
+        name: Prediction
         curve: smooth
