@@ -213,6 +213,16 @@ def state_is_available(state) -> bool:
     return state is not None and state.state not in (None, "unknown", "unavailable")
 
 
+def state_value(state) -> str | None:
+    if state is None:
+        return None
+    return state.state
+
+
+def entity_exists(hass: HomeAssistant, entity_id: str) -> bool:
+    return hass.states.get(entity_id) is not None
+
+
 @dataclass
 class LearnedRoomModel:
     heat_rate_c_per_hour: float = DEFAULT_HEAT_RATE_C_PER_HOUR
@@ -415,7 +425,7 @@ class BoilerMpcController:
         self.last_change_ts = 0.0
         self.last_command: bool | None = None
         self.enabled = True
-        self.latest: dict = {"boiler_on": False, "wanted_on": False, "reason": "starting", "rooms": [], "active_demands": [], "enabled": True, "anti_cycle": {}}
+        self.latest: dict = {"boiler_on": None, "wanted_on": False, "reason": "starting", "rooms": [], "active_demands": [], "enabled": True, "anti_cycle": {}, "boiler_entity_available": False}
         self._rate_store = Store(hass, LEARNED_RATES_STORAGE_VERSION, f"{LEARNED_RATES_STORAGE_KEY}_{entry.entry_id}")
         self._rate_models: dict[str, LearnedRoomModel] = {}
         self._rates_loaded = False
@@ -433,6 +443,9 @@ class BoilerMpcController:
         boiler_control = cfg["boiler_switch"]
 
         boiler_state = self.hass.states.get(boiler_control)
+        boiler_entity_exists = boiler_state is not None
+        boiler_entity_available = state_is_available(boiler_state)
+        boiler_entity_state = state_value(boiler_state)
         boiler_is_on = self._boiler_entity_is_on(boiler_control, boiler_state)
         outdoor_c = as_float_state(self.hass.states.get(cfg["outdoor_sensor"]))
 
@@ -510,6 +523,21 @@ class BoilerMpcController:
             final_reason = reason
         if startup_safety_action:
             self._startup_safety_action = startup_safety_action
+
+        # Re-read the boiler entity after any command. This avoids showing a
+        # fake OFF state when the selected boiler control entity is actually
+        # missing, unknown, or unavailable during Home Assistant startup.
+        boiler_state_after = self.hass.states.get(boiler_control)
+        boiler_entity_exists = boiler_state_after is not None
+        boiler_entity_available = state_is_available(boiler_state_after)
+        boiler_entity_state = state_value(boiler_state_after)
+        if boiler_entity_available:
+            actual_after = self._boiler_entity_is_on(boiler_control, boiler_state_after)
+        else:
+            actual_after = None
+            anti_cycle["state"] = "boiler_unavailable"
+            anti_cycle["block_reason"] = "boiler_entity_unavailable"
+            anti_cycle["boiler_entity_state"] = boiler_entity_state or "missing"
         active_demands = [r.name for r in statuses if r.heat_demand]
         stale_room_list = [r.name for r in statuses if r.sensor_stale]
         healthy_rooms = len([r for r in statuses if r.available and not r.sensor_stale])
@@ -522,7 +550,11 @@ class BoilerMpcController:
             "mode": "day" if daytime else "night",
             "outdoor_c": outdoor_c,
             "boiler_on": actual_after,
-            "boiler_on_numeric": 1 if actual_after else 0,
+            "boiler_on_numeric": None if actual_after is None else (1 if actual_after else 0),
+            "boiler_entity_id": boiler_control,
+            "boiler_entity_exists": boiler_entity_exists,
+            "boiler_entity_available": boiler_entity_available,
+            "boiler_entity_state": boiler_entity_state or "missing",
             "wanted_on": wanted_on,
             "wanted_on_numeric": 1 if wanted_on else 0,
             "applied_wanted_on": wanted_to_apply,
@@ -707,6 +739,32 @@ class BoilerMpcController:
         min_off = int(cfg["min_off_seconds"])
         min_on = int(cfg["min_on_seconds"])
         max_on = int(cfg["max_on_seconds"])
+
+        boiler_state = self.hass.states.get(boiler_control)
+        if not state_is_available(boiler_state):
+            # Do not start or advance anti-cycle timers from a guessed OFF value
+            # while the configured boiler entity is missing/unavailable. This is
+            # only a reporting/control block; startup safety will retry on the
+            # next coordinator update.
+            elapsed_for_display = now_ts - self.last_change_ts if self.last_change_ts else 0
+            anti_cycle = {
+                "state": "boiler_unavailable",
+                "block_reason": "boiler_entity_unavailable",
+                "last_boiler_change": ts_to_local_iso(self.last_change_ts) if self.last_change_ts else None,
+                "boiler_state_duration_s": int(elapsed_for_display),
+                "boiler_state_duration": format_hhmmss(elapsed_for_display),
+                "min_on_remaining_s": 0,
+                "min_on_remaining": "00:00:00",
+                "min_off_remaining_s": 0,
+                "min_off_remaining": "00:00:00",
+                "max_on_remaining_s": 0,
+                "max_on_remaining": "00:00:00",
+                "next_allowed_change_at": None,
+                "next_allowed_change_in_s": 0,
+                "next_allowed_change_in": "00:00:00",
+                "boiler_entity_state": state_value(boiler_state) or "missing",
+            }
+            return actual_on, "Boiler control entity unavailable", anti_cycle
 
         if self.last_command is None:
             # On restart/reload we do not know when the physical boiler last
