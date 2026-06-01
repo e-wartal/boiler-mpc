@@ -49,8 +49,8 @@ class BoilerMpcStatusSensor(BoilerMpcBaseSensor):
     def native_value(self):
         boiler_on = self.coordinator.data.get("boiler_on")
         if boiler_on is None:
-            return "unavailable"
-        return "on" if boiler_on else "off"
+            return "Unavailable"
+        return "On" if boiler_on else "Off"
 
     @property
     def extra_state_attributes(self):

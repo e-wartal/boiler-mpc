@@ -224,6 +224,59 @@ def entity_exists(hass: HomeAssistant, entity_id: str) -> bool:
     return hass.states.get(entity_id) is not None
 
 
+def display_text(value) -> str:
+    """Return a consistent human-readable display value for dashboards.
+
+    Dashboard-facing strings use one style: first word starts with a capital
+    letter, following words are lower-case where possible. Internal values are
+    kept unchanged for automations and backwards compatibility.
+    """
+    if value is None:
+        return "None"
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    if isinstance(value, (list, tuple, set)):
+        return ", ".join(str(item) for item in value) if value else "None"
+
+    text = str(value).strip()
+    if not text:
+        return "None"
+
+    text = text.replace("_", " ")
+
+    if ":" in text:
+        prefix, rest = text.split(":", 1)
+        prefix = prefix.strip().lower().capitalize()
+        rest = rest.strip()
+        if rest:
+            rest = rest[0].lower() + rest[1:]
+            return f"{prefix}: {rest}"
+        return prefix
+
+    return text.lower().capitalize()
+
+
+def add_display_fields(data: dict) -> dict:
+    """Add dashboard display fields without changing automation-safe values."""
+    data["boiler_on_display"] = display_text("Unavailable" if data.get("boiler_on") is None else ("On" if data.get("boiler_on") else "Off"))
+    data["wanted_on_display"] = display_text(data.get("wanted_on"))
+    data["applied_wanted_on_display"] = display_text(data.get("applied_wanted_on"))
+    data["controller_health_display"] = display_text(data.get("controller_health"))
+    data["reason_display"] = display_text(data.get("reason"))
+    data["mode_display"] = display_text(data.get("mode"))
+    data["anti_cycle_state_display"] = display_text(data.get("anti_cycle_state"))
+    data["block_reason_display"] = display_text(data.get("block_reason"))
+    data["startup_safety_action_display"] = display_text(data.get("startup_safety_action"))
+    data["active_demands_display"] = display_text(data.get("active_demands"))
+    data["stale_room_list_display"] = display_text(data.get("stale_room_list"))
+    data["healthy_rooms_display"] = display_text(data.get("healthy_rooms"))
+    data["stale_rooms_display"] = display_text(data.get("stale_rooms"))
+    data["boiler_entity_state_display"] = display_text(data.get("boiler_entity_state"))
+    data["boiler_entity_available_display"] = display_text(data.get("boiler_entity_available"))
+    data["last_update_display"] = display_text(data.get("last_update"))
+    return data
+
+
 @dataclass
 class LearnedRoomModel:
     heat_rate_c_per_hour: float = DEFAULT_HEAT_RATE_C_PER_HOUR
@@ -511,6 +564,7 @@ class BoilerMpcController:
                 "rooms": self.latest.get("rooms", []),
                 "enabled": self.enabled,
             }
+            add_display_fields(self.latest)
             return self.latest
 
         if cfg.get("sync_trv_setpoints", True):
@@ -645,6 +699,7 @@ class BoilerMpcController:
             "rooms": [r.as_dict() for r in statuses],
             "enabled": self.enabled,
         }
+        add_display_fields(self.latest)
         return self.latest
 
     def _evaluate_room(self, room: dict, now: datetime, outdoor_c: float | None, horizon_hours: float, cfg: dict) -> RoomStatus:

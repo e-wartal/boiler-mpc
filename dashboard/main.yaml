@@ -19,22 +19,27 @@ views:
         icon: mdi:fire
       - type: attribute
         entity: sensor.boiler_mpc_status
-        attribute: controller_health
+        attribute: controller_health_display
         name: Health
         icon: mdi:heart-pulse
       - type: attribute
         entity: sensor.boiler_mpc_status
-        attribute: wanted_on
+        attribute: wanted_on_display
         name: Wanted heat
         icon: mdi:radiator
       - type: attribute
         entity: sensor.boiler_mpc_status
-        attribute: reason
+        attribute: reason_display
         name: Reason
         icon: mdi:information-outline
       - type: attribute
         entity: sensor.boiler_mpc_status
-        attribute: mode
+        attribute: startup_grace_remaining
+        name: Startup remaining
+        icon: mdi:timer-sand
+      - type: attribute
+        entity: sensor.boiler_mpc_status
+        attribute: mode_display
         name: Mode
         icon: mdi:theme-light-dark
       - entity: sensor.boiler_mpc_outdoor_temperature
@@ -44,12 +49,12 @@ views:
         label: Anti-cycle
       - type: attribute
         entity: sensor.boiler_mpc_status
-        attribute: anti_cycle_state
+        attribute: anti_cycle_state_display
         name: State
         icon: mdi:timer-cog-outline
       - type: attribute
         entity: sensor.boiler_mpc_status
-        attribute: block_reason
+        attribute: block_reason_display
         name: Block reason
         icon: mdi:block-helper
       - type: attribute
@@ -86,7 +91,7 @@ views:
         label: Rooms
       - type: attribute
         entity: sensor.boiler_mpc_status
-        attribute: active_demands
+        attribute: active_demands_display
         name: Demand rooms
         icon: mdi:home-thermometer
       - type: attribute
@@ -96,12 +101,12 @@ views:
         icon: mdi:home-check-outline
       - type: attribute
         entity: sensor.boiler_mpc_status
-        attribute: stale_room_list
+        attribute: stale_room_list_display
         name: Stale rooms
         icon: mdi:home-alert-outline
       - type: attribute
         entity: sensor.boiler_mpc_status
-        attribute: last_update
+        attribute: last_update_display
         name: Last update
         icon: mdi:update
     - type: custom:apexcharts-card
