@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timezone
 import logging
+import math
 import time
 
 from homeassistant.helpers.storage import Store
@@ -24,6 +25,9 @@ MIN_LEARN_INTERVAL_SECONDS = 5 * 60
 MAX_LEARN_INTERVAL_SECONDS = 90 * 60
 MIN_TEMP_CHANGE_C = 0.03
 RATE_EMA_ALPHA = 0.18
+
+LOW_CONFIDENCE_SAMPLES = 10
+HIGH_CONFIDENCE_SAMPLES = 50
 
 
 @dataclass
@@ -51,6 +55,12 @@ class RoomStatus:
     learned_cool_rate_c_per_hour_at_0c: float | None = None
     heat_samples: int = 0
     cool_samples: int = 0
+    heat_learning_confidence: str = "low"
+    cool_learning_confidence: str = "low"
+    heat_rate_stddev_c_per_hour: float | None = None
+    cool_rate_stddev_c_per_hour_at_0c: float | None = None
+    last_heat_update: str | None = None
+    last_cool_update: str | None = None
 
     def as_dict(self):
         return self.__dict__
@@ -164,6 +174,12 @@ class LearnedRoomModel:
     cool_rate_c_per_hour_at_0c: float = DEFAULT_COOL_RATE_C_PER_HOUR_AT_0C
     heat_samples: int = 0
     cool_samples: int = 0
+    heat_learning_confidence: str = "low"
+    cool_learning_confidence: str = "low"
+    heat_rate_stddev_c_per_hour: float | None = None
+    cool_rate_stddev_c_per_hour_at_0c: float | None = None
+    last_heat_update: str | None = None
+    last_cool_update: str | None = None
     last_temp_c: float | None = None
     last_outdoor_c: float | None = None
     last_boiler_on: bool | None = None
@@ -182,6 +198,12 @@ class LearnedRoomModel:
             "cool_rate_c_per_hour_at_0c": round(self.cool_rate_c_per_hour_at_0c, 4),
             "heat_samples": self.heat_samples,
             "cool_samples": self.cool_samples,
+            "heat_rate_mean_c_per_hour": self._round_or_none(self.heat_rate_mean_c_per_hour, 4),
+            "heat_rate_m2": round(self.heat_rate_m2, 6),
+            "cool_rate_mean_c_per_hour_at_0c": self._round_or_none(self.cool_rate_mean_c_per_hour_at_0c, 4),
+            "cool_rate_m2": round(self.cool_rate_m2, 6),
+            "last_heat_update_ts": self.last_heat_update_ts,
+            "last_cool_update_ts": self.last_cool_update_ts,
         }
 
     @classmethod
@@ -192,6 +214,12 @@ class LearnedRoomModel:
             cool_rate_c_per_hour_at_0c=clamp(as_float_value(data.get("cool_rate_c_per_hour_at_0c")) or DEFAULT_COOL_RATE_C_PER_HOUR_AT_0C, 0.03, 1.5),
             heat_samples=max(0, int(data.get("heat_samples", 0))),
             cool_samples=max(0, int(data.get("cool_samples", 0))),
+            heat_rate_mean_c_per_hour=as_float_value(data.get("heat_rate_mean_c_per_hour")),
+            heat_rate_m2=max(0.0, as_float_value(data.get("heat_rate_m2")) or 0.0),
+            cool_rate_mean_c_per_hour_at_0c=as_float_value(data.get("cool_rate_mean_c_per_hour_at_0c")),
+            cool_rate_m2=max(0.0, as_float_value(data.get("cool_rate_m2")) or 0.0),
+            last_heat_update_ts=as_float_value(data.get("last_heat_update_ts")),
+            last_cool_update_ts=as_float_value(data.get("last_cool_update_ts")),
         )
 
     def observe(self, temp_c: float, outdoor_c: float | None, boiler_on: bool, now_ts: float, weather_compensation: bool) -> None:
@@ -219,26 +247,98 @@ class LearnedRoomModel:
             heat_per_hour = (delta_c / dt_hours) + cool_per_hour
             if weather_compensation:
                 heat_per_hour = heat_per_hour / weather_factor(avg_outdoor_c)
+            learned_heat = clamp(heat_per_hour, 0.1, 4.0)
             self.heat_rate_c_per_hour = self._ema(
                 self.heat_rate_c_per_hour,
-                clamp(heat_per_hour, 0.1, 4.0),
+                learned_heat,
                 self.heat_samples,
             )
             self.heat_samples += 1
+            self.last_heat_update_ts = now_ts
+            self._update_heat_stats(learned_heat)
             self.dirty = True
 
         elif not boiler_on and delta_c < -MIN_TEMP_CHANGE_C:
             delta_factor = outdoor_delta_factor(avg_temp_c, avg_outdoor_c)
-            learned_cool = (-delta_c / dt_hours) / delta_factor
+            learned_cool = clamp((-delta_c / dt_hours) / delta_factor, 0.03, 1.5)
             self.cool_rate_c_per_hour_at_0c = self._ema(
                 self.cool_rate_c_per_hour_at_0c,
-                clamp(learned_cool, 0.03, 1.5),
+                learned_cool,
                 self.cool_samples,
             )
             self.cool_samples += 1
+            self.last_cool_update_ts = now_ts
+            self._update_cool_stats(learned_cool)
             self.dirty = True
 
         self._remember(temp_c, outdoor_c, boiler_on, now_ts)
+
+    def heat_confidence(self) -> str:
+        return self._confidence(self.heat_samples)
+
+    def cool_confidence(self) -> str:
+        return self._confidence(self.cool_samples)
+
+    def heat_stddev(self) -> float | None:
+        return self._stddev(self.heat_rate_m2, self.heat_samples)
+
+    def cool_stddev(self) -> float | None:
+        return self._stddev(self.cool_rate_m2, self.cool_samples)
+
+    def last_heat_update_iso(self) -> str | None:
+        return self._ts_to_iso(self.last_heat_update_ts)
+
+    def last_cool_update_iso(self) -> str | None:
+        return self._ts_to_iso(self.last_cool_update_ts)
+
+    def _update_heat_stats(self, value: float) -> None:
+        self.heat_rate_mean_c_per_hour, self.heat_rate_m2 = self._update_stats(
+            self.heat_rate_mean_c_per_hour,
+            self.heat_rate_m2,
+            self.heat_samples,
+            value,
+        )
+
+    def _update_cool_stats(self, value: float) -> None:
+        self.cool_rate_mean_c_per_hour_at_0c, self.cool_rate_m2 = self._update_stats(
+            self.cool_rate_mean_c_per_hour_at_0c,
+            self.cool_rate_m2,
+            self.cool_samples,
+            value,
+        )
+
+    @staticmethod
+    def _confidence(sample_count: int) -> str:
+        if sample_count < LOW_CONFIDENCE_SAMPLES:
+            return "low"
+        if sample_count < HIGH_CONFIDENCE_SAMPLES:
+            return "medium"
+        return "high"
+
+    @staticmethod
+    def _stddev(m2: float, sample_count: int) -> float | None:
+        if sample_count < 2:
+            return None
+        return math.sqrt(max(0.0, m2 / (sample_count - 1)))
+
+    @staticmethod
+    def _update_stats(mean: float | None, m2: float, sample_count: int, value: float) -> tuple[float, float]:
+        if sample_count <= 1 or mean is None:
+            return value, 0.0
+        delta = value - mean
+        new_mean = mean + delta / sample_count
+        delta2 = value - new_mean
+        return new_mean, m2 + delta * delta2
+
+    @staticmethod
+    def _ts_to_iso(ts: float | None) -> str | None:
+        if ts is None:
+            return None
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
+
+    @staticmethod
+    def _round_or_none(value: float | None, ndigits: int) -> float | None:
+        return None if value is None else round(value, ndigits)
 
     def _remember(self, temp_c: float, outdoor_c: float | None, boiler_on: bool, now_ts: float) -> None:
         self.last_temp_c = temp_c
@@ -392,7 +492,13 @@ class BoilerMpcController:
                               valve_only_demand=False, too_hot_now=too_hot_now, too_hot_soon=too_hot_soon,
                               learned_heat_rate_c_per_hour=round(model.heat_rate_c_per_hour, 3),
                               learned_cool_rate_c_per_hour_at_0c=round(model.cool_rate_c_per_hour_at_0c, 3),
-                              heat_samples=model.heat_samples, cool_samples=model.cool_samples)
+                              heat_samples=model.heat_samples, cool_samples=model.cool_samples,
+                              heat_learning_confidence=model.heat_confidence(),
+                              cool_learning_confidence=model.cool_confidence(),
+                              heat_rate_stddev_c_per_hour=round(model.heat_stddev(), 3) if model.heat_stddev() is not None else None,
+                              cool_rate_stddev_c_per_hour_at_0c=round(model.cool_stddev(), 3) if model.cool_stddev() is not None else None,
+                              last_heat_update=model.last_heat_update_iso(),
+                              last_cool_update=model.last_cool_update_iso())
 
         valve_only_demand = False
         if valve_pct is not None:
