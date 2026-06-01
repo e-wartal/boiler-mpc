@@ -833,13 +833,14 @@ class BoilerMpcController:
     async def _sync_room_trv_setpoints(self, cfg: dict, now: datetime) -> None:
         """Push each room's active target into its TRV when safe.
 
-        Each room can define its own day_start/night_start.
-        If missing or empty, the global schedule is used.
-        Empty, missing, or unavailable TRV climate entities are skipped. This
-        prevents Home Assistant startup warnings and avoids overwriting devices
-        the user intentionally left out of the room config.
+        TRV control is optional per room. Rooms can define their own min/max
+        setpoint limits so the MPC cannot write unsafe values, cannot write 0°C,
+        and cannot override room-specific comfort limits.
         """
         for room in cfg.get("rooms", []):
+            if room.get("trv_sync_enabled", True) is False:
+                continue
+
             trv_entity = room.get("trv_entity") or None
             if not trv_entity or not trv_entity.startswith("climate."):
                 continue
@@ -853,15 +854,56 @@ class BoilerMpcController:
             room_night_start = room.get("night_start") or cfg["night_start"]
             room_daytime = is_daytime(now, room_day_start, room_night_start)
 
-            target = float(room["day_target_c"] if room_daytime else room["night_target_c"])
+            target = as_float_value(room["day_target_c"] if room_daytime else room["night_target_c"])
+            if target is None or target <= 0:
+                _LOGGER.debug("Skipping TRV sync for %s because target is invalid: %s", trv_entity, target)
+                continue
+
+            min_limit = as_float_value(room.get("trv_min_setpoint_c"))
+            max_limit = as_float_value(room.get("trv_max_setpoint_c"))
+
+            if min_limit is None:
+                min_limit = 4.0
+            if max_limit is None:
+                max_limit = 35.0
+
+            min_limit = clamp(min_limit, 4.0, 35.0)
+            max_limit = clamp(max_limit, 4.0, 35.0)
+
+            if min_limit > max_limit:
+                _LOGGER.warning(
+                    "Skipping TRV sync for %s because min limit %.1f is greater than max limit %.1f",
+                    trv_entity,
+                    min_limit,
+                    max_limit,
+                )
+                continue
+
+            target = clamp(target, min_limit, max_limit)
+
+            # If the room is already above its target plus safety margin, move the
+            # TRV down to the configured minimum limit. This closes/reduces the
+            # radiator without ever sending an invalid 0°C setpoint.
+            temp_sensor = room.get("temperature_sensor") or None
+            temp_state = self.hass.states.get(temp_sensor) if temp_sensor else None
+            room_temp = as_float_state(temp_state)
+            if room_temp is None:
+                room_temp = attr_float(trv_state, TEMP_ATTR_KEYS)
+
+            if room_temp is not None and room_temp >= target + float(cfg.get("safety_margin_c", 0.7)):
+                target = min_limit
+
             target = clamp(target, 4.0, 35.0)
+            if target <= 0:
+                _LOGGER.debug("Skipping TRV sync for %s because clamped target is invalid: %s", trv_entity, target)
+                continue
 
             await self.hass.services.async_call(
                 "climate",
                 "set_temperature",
                 {
                     "entity_id": trv_entity,
-                    "temperature": target,
+                    "temperature": round(target, 1),
                 },
                 blocking=False,
             )

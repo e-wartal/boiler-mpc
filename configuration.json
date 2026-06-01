@@ -3,7 +3,10 @@
     "name": "Living Room",
     "temperature_sensor": "sensor.living_room_temperature_and_humidity_sensor_temperature",
     "trv_entity": "climate.living_room_thermostatic_radiator_valve_device",
-    "trv_valve_sensor": "",
+
+    "trv_sync_enabled": true,
+    "trv_min_setpoint_c": 17.0,
+    "trv_max_setpoint_c": 21.0,
 
     "day_start": "07:00",
     "night_start": "22:30",
@@ -17,7 +20,10 @@
     "name": "Victoria Bedroom",
     "temperature_sensor": "sensor.victoria_bedroom_temperature_and_humidity_sensor_temperature",
     "trv_entity": "climate.victoria_bedroom_thermostatic_radiator_valve_device",
-    "trv_valve_sensor": "",
+
+    "trv_sync_enabled": true,
+    "trv_min_setpoint_c": 16.0,
+    "trv_max_setpoint_c": 18.0,
 
     "day_start": "07:00",
     "night_start": "20:00",
@@ -31,7 +37,10 @@
     "name": "Master Bedroom",
     "temperature_sensor": "sensor.master_bedroom_temperature_and_humidity_sensor_temperature",
     "trv_entity": "climate.master_bedroom_thermostatic_radiator_valve_device",
-    "trv_valve_sensor": "",
+
+    "trv_sync_enabled": true,
+    "trv_min_setpoint_c": 16.0,
+    "trv_max_setpoint_c": 18.0,
 
     "day_start": "07:00",
     "night_start": "20:00",
@@ -45,7 +54,10 @@
     "name": "Dressing Room",
     "temperature_sensor": "sensor.dressing_room_temperature_and_humidity_sensor_temperature",
     "trv_entity": "climate.dressing_room_thermostatic_radiator_valve_device",
-    "trv_valve_sensor": "",
+
+    "trv_sync_enabled": true,
+    "trv_min_setpoint_c": 15.0,
+    "trv_max_setpoint_c": 17.0,
 
     "day_start": "07:00",
     "night_start": "20:00",

@@ -15,6 +15,9 @@ DEFAULT_ROOMS = [
         "temperature_sensor": "sensor.living_room_temperature",
         "trv_entity": "climate.living_room_trv",
         "trv_valve_sensor": "",
+        "trv_sync_enabled": True,
+        "trv_min_setpoint_c": 4.0,
+        "trv_max_setpoint_c": 35.0,
         "day_target_c": 21.0,
         "night_target_c": 17.0,
         "day_start": "",
@@ -26,6 +29,9 @@ DEFAULT_ROOMS = [
         "temperature_sensor": "sensor.victoria_room_temperature",
         "trv_entity": "",
         "trv_valve_sensor": "",
+        "trv_sync_enabled": True,
+        "trv_min_setpoint_c": 4.0,
+        "trv_max_setpoint_c": 35.0,
         "day_target_c": 17.0,
         "night_target_c": 17.0,
         "day_start": "",
@@ -37,6 +43,9 @@ DEFAULT_ROOMS = [
         "temperature_sensor": "",
         "trv_entity": "climate.veronica_room_trv",
         "trv_valve_sensor": "",
+        "trv_sync_enabled": True,
+        "trv_min_setpoint_c": 4.0,
+        "trv_max_setpoint_c": 35.0,
         "day_target_c": 17.0,
         "night_target_c": 17.0,
         "day_start": "",
@@ -160,5 +169,35 @@ def validate_rooms(rooms):
         room.setdefault("temperature_sensor", "")
         room.setdefault("trv_entity", "")
         room.setdefault("trv_valve_sensor", "")
+        room.setdefault("trv_sync_enabled", True)
+        room.setdefault("trv_min_setpoint_c", None)
+        room.setdefault("trv_max_setpoint_c", None)
+        validate_trv_setpoint_limits(room)
         room.setdefault("day_start", "")
         room.setdefault("night_start", "")
+
+
+def validate_trv_setpoint_limits(room: dict) -> None:
+    min_sp = room.get("trv_min_setpoint_c")
+    max_sp = room.get("trv_max_setpoint_c")
+
+    if min_sp in ("", None) and max_sp in ("", None):
+        return
+
+    if min_sp in ("", None) or max_sp in ("", None):
+        raise ValueError("trv_min_setpoint_c and trv_max_setpoint_c must be configured together")
+
+    try:
+        min_sp = float(min_sp)
+        max_sp = float(max_sp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("TRV setpoint limits must be numbers") from exc
+
+    if min_sp < 4.0 or max_sp > 35.0:
+        raise ValueError("TRV setpoint limits must be within 4.0 - 35.0 °C")
+
+    if min_sp > max_sp:
+        raise ValueError("trv_min_setpoint_c cannot be greater than trv_max_setpoint_c")
+
+    room["trv_min_setpoint_c"] = min_sp
+    room["trv_max_setpoint_c"] = max_sp
