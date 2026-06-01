@@ -1,0 +1,11 @@
+force_update:
+  name: Force update
+  description: Force Boiler MPC to calculate immediately.
+
+enable:
+  name: Enable controller
+  description: Enable Boiler MPC boiler control.
+
+disable:
+  name: Disable controller
+  description: Disable Boiler MPC boiler control. The integration will still calculate predictions but will not switch the boiler.

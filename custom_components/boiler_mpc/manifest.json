@@ -1,0 +1,12 @@
+{
+  "domain": "boiler_mpc",
+  "name": "Boiler MPC",
+  "version": "1.0.0",
+  "documentation": "https://github.com/e-wartal/boiler-mpc",
+  "issue_tracker": "https://github.com/e-wartal/boiler-mpc/issues",
+  "codeowners": ["@e-wartal"],
+  "config_flow": true,
+  "dependencies": [],
+  "requirements": [],
+  "iot_class": "local_push"
+}

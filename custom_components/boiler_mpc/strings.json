@@ -1,0 +1,62 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Boiler MPC",
+        "description": "Configure your ON/OFF boiler MPC controller.",
+        "data": {
+          "boiler_switch": "Boiler control entity, switch or climate",
+          "outdoor_sensor": "Outdoor temperature sensor",
+          "rooms_json": "Rooms JSON",
+          "day_start": "Day start",
+          "night_start": "Night start",
+          "sample_seconds": "Update interval seconds",
+          "sensor_stale_seconds": "Temperature sensor stale warning seconds",
+          "startup_grace_seconds": "Startup grace period seconds",
+          "prediction_minutes": "Prediction horizon minutes",
+          "min_on_seconds": "Minimum boiler ON seconds",
+          "min_off_seconds": "Minimum boiler OFF seconds",
+          "max_on_seconds": "Maximum continuous ON seconds",
+          "safety_margin_c": "Overheat safety margin \u00b0C",
+          "weather_compensation": "Use weather compensation",
+          "sync_trv_setpoints": "Sync room TRV setpoints for protection",
+          "boiler_heat_setpoint_c": "Climate boiler ON setpoint \u00b0C",
+          "boiler_off_setpoint_c": "Climate boiler OFF setpoint \u00b0C"
+        }
+      }
+    },
+    "error": {
+      "invalid_rooms_json": "Rooms JSON is invalid."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Boiler MPC options",
+        "description": "Edit MPC settings.",
+        "data": {
+          "boiler_switch": "Boiler control entity, switch or climate",
+          "outdoor_sensor": "Outdoor temperature sensor",
+          "rooms_json": "Rooms JSON",
+          "day_start": "Day start",
+          "night_start": "Night start",
+          "sample_seconds": "Update interval seconds",
+          "sensor_stale_seconds": "Temperature sensor stale warning seconds",
+          "startup_grace_seconds": "Startup grace period seconds",
+          "prediction_minutes": "Prediction horizon minutes",
+          "min_on_seconds": "Minimum boiler ON seconds",
+          "min_off_seconds": "Minimum boiler OFF seconds",
+          "max_on_seconds": "Maximum continuous ON seconds",
+          "safety_margin_c": "Overheat safety margin \u00b0C",
+          "weather_compensation": "Use weather compensation",
+          "sync_trv_setpoints": "Sync room TRV setpoints for protection",
+          "boiler_heat_setpoint_c": "Climate boiler ON setpoint \u00b0C",
+          "boiler_off_setpoint_c": "Climate boiler OFF setpoint \u00b0C"
+        }
+      }
+    },
+    "error": {
+      "invalid_rooms_json": "Rooms JSON is invalid."
+    }
+  }
+}
