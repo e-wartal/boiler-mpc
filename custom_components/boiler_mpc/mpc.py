@@ -28,7 +28,7 @@ RATE_EMA_ALPHA = 0.18
 
 LOW_CONFIDENCE_SAMPLES = 10
 HIGH_CONFIDENCE_SAMPLES = 50
-DEFAULT_SENSOR_STALE_SECONDS = 3600
+DEFAULT_SENSOR_STALE_SECONDS = 10800
 
 
 @dataclass
@@ -579,13 +579,14 @@ class BoilerMpcController:
                               last_temperature_update=last_temperature_update)
 
         valve_only_demand = False
-        if valve_pct is not None:
-            valve_only_demand = valve_pct >= 30
-        elif trv_state is not None:
-            valve_only_demand = hvac_action_demands_heat(trv_state)
+        if not sensor_stale:
+            if valve_pct is not None:
+                valve_only_demand = valve_pct >= 30
+            elif trv_state is not None:
+                valve_only_demand = hvac_action_demands_heat(trv_state)
 
         fallback_source = "stale_temperature" if sensor_stale else ("valve_only" if valve_only_demand else "no_temperature")
-        fallback_reason = "temperature sensor stale; prediction and learning disabled" if sensor_stale else ("valve-only room; no prediction/overheat safety" if valve_only_demand else "temperature unavailable")
+        fallback_reason = "temperature sensor stale; prediction, learning and room demand disabled" if sensor_stale else ("valve-only room; no prediction/overheat safety" if valve_only_demand else "temperature unavailable")
 
         return RoomStatus(name=name, available=bool(trv_state or valve_state), source=fallback_source,
                           mode="day" if room_daytime else "night", day_start=room_day_start, night_start=room_night_start,
