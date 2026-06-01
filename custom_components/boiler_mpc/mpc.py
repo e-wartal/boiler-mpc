@@ -29,6 +29,7 @@ RATE_EMA_ALPHA = 0.18
 LOW_CONFIDENCE_SAMPLES = 10
 HIGH_CONFIDENCE_SAMPLES = 50
 DEFAULT_SENSOR_STALE_SECONDS = 10800
+DEFAULT_STARTUP_GRACE_SECONDS = 60
 RATE_SAVE_MIN_INTERVAL_SECONDS = 5 * 60
 
 
@@ -432,6 +433,7 @@ class BoilerMpcController:
         self._last_rate_save_ts = 0.0
         self._startup_safety_checked = False
         self._startup_safety_action: str | None = None
+        self._startup_ts = time.time()
 
     async def async_update(self) -> dict:
         await self._async_load_rate_models()
@@ -448,6 +450,66 @@ class BoilerMpcController:
         boiler_entity_state = state_value(boiler_state)
         boiler_is_on = self._boiler_entity_is_on(boiler_control, boiler_state)
         outdoor_c = as_float_state(self.hass.states.get(cfg["outdoor_sensor"]))
+
+        startup_grace_seconds = int(cfg.get("startup_grace_seconds", DEFAULT_STARTUP_GRACE_SECONDS))
+        startup_elapsed = time.time() - self._startup_ts
+        if startup_grace_seconds > 0 and startup_elapsed < startup_grace_seconds:
+            remaining_s = max(0, startup_grace_seconds - int(startup_elapsed))
+            anti_cycle = {
+                "state": "startup_grace",
+                "block_reason": "waiting_for_entities",
+                "last_boiler_change": ts_to_local_iso(self.last_change_ts) if self.last_change_ts else None,
+                "boiler_state_duration_s": 0,
+                "boiler_state_duration": "00:00:00",
+                "min_on_remaining_s": 0,
+                "min_on_remaining": "00:00:00",
+                "min_off_remaining_s": 0,
+                "min_off_remaining": "00:00:00",
+                "max_on_remaining_s": 0,
+                "max_on_remaining": "00:00:00",
+                "next_allowed_change_at": None,
+                "next_allowed_change_in_s": remaining_s,
+                "next_allowed_change_in": format_hhmmss(remaining_s),
+                "boiler_entity_state": boiler_entity_state or "missing",
+                "startup_safety_action": "waiting_startup_grace",
+            }
+
+            actual_now = boiler_is_on if boiler_entity_available else None
+            self.latest = {
+                "last_update": now.isoformat(timespec="seconds"),
+                "mode": "day" if daytime else "night",
+                "outdoor_c": outdoor_c,
+                "boiler_on": actual_now,
+                "boiler_on_numeric": None if actual_now is None else (1 if actual_now else 0),
+                "boiler_entity_id": boiler_control,
+                "boiler_entity_exists": boiler_entity_exists,
+                "boiler_entity_available": boiler_entity_available,
+                "boiler_entity_state": boiler_entity_state or "missing",
+                "wanted_on": False,
+                "wanted_on_numeric": 0,
+                "applied_wanted_on": False,
+                "reason": f"STARTING: waiting for entities, {format_hhmmss(remaining_s)} remaining",
+                "anti_cycle": anti_cycle,
+                "startup_safety_action": "waiting_startup_grace",
+                "anti_cycle_state": anti_cycle.get("state"),
+                "anti_cycle_block_reason": anti_cycle.get("block_reason"),
+                "block_reason": anti_cycle.get("block_reason") or "none",
+                "last_boiler_change": anti_cycle.get("last_boiler_change"),
+                "min_on_remaining": anti_cycle.get("min_on_remaining"),
+                "min_off_remaining": anti_cycle.get("min_off_remaining"),
+                "max_on_remaining": anti_cycle.get("max_on_remaining"),
+                "boiler_state_duration": anti_cycle.get("boiler_state_duration"),
+                "next_allowed_change_at": anti_cycle.get("next_allowed_change_at"),
+                "next_allowed_change_in": anti_cycle.get("next_allowed_change_in"),
+                "healthy_rooms": 0,
+                "stale_rooms": 0,
+                "stale_room_list": [],
+                "controller_health": "starting",
+                "active_demands": [],
+                "rooms": self.latest.get("rooms", []),
+                "enabled": self.enabled,
+            }
+            return self.latest
 
         if cfg.get("sync_trv_setpoints", True):
             await self._sync_room_trv_setpoints(cfg, now)
