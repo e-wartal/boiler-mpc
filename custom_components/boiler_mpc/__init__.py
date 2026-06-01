@@ -19,13 +19,24 @@ def _next_aligned_update_time(interval_seconds: int) -> datetime:
     """Return the next wall-clock aligned update time.
 
     Example for 300 seconds: 12:00, 12:05, 12:10, 12:15...
+
+    The next refresh is kept at least 60 seconds in the future. This avoids
+    scheduling an aligned refresh a few seconds after startup/reload, which can
+    happen when Home Assistant finishes loading just before a 5-minute boundary.
     """
     interval_seconds = max(1, int(interval_seconds))
+    min_delay_seconds = 60
     now = dt_util.now()
+    earliest = now + timedelta(seconds=min_delay_seconds)
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     elapsed_seconds = int((now - midnight).total_seconds())
     next_elapsed = ((elapsed_seconds // interval_seconds) + 1) * interval_seconds
-    return midnight + timedelta(seconds=next_elapsed)
+    next_run = midnight + timedelta(seconds=next_elapsed)
+
+    while next_run < earliest:
+        next_run += timedelta(seconds=interval_seconds)
+
+    return next_run
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
