@@ -6,6 +6,7 @@ from datetime import timedelta
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.event import async_call_later
 
 from .const import DOMAIN, PLATFORMS, DEFAULT_SCAN_INTERVAL
 from .mpc import BoilerMpcController
@@ -52,9 +53,39 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "coordinator": coordinator,
     }
 
+    _schedule_startup_refreshes(hass, entry, coordinator)
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_update_options))
     return True
+
+
+def _schedule_startup_refreshes(hass: HomeAssistant, entry: ConfigEntry, coordinator: DataUpdateCoordinator) -> None:
+    """Refresh immediately after startup grace instead of waiting for the normal scan interval.
+
+    The normal production update interval is often 300 seconds. Without this
+    helper, a 60 second startup grace can become up to a 6 minute wait after
+    Home Assistant restarts. We refresh when the grace period ends, then retry
+    a few times because MQTT/Zigbee entities can still be loading.
+    """
+    grace_seconds = max(0, int(entry.options.get("startup_grace_seconds", 60)))
+    if grace_seconds <= 0:
+        return
+
+    retry_offsets = [0, 10, 20, 30, 60, 90, 120]
+
+    async def _request_startup_refresh() -> None:
+        if entry.entry_id not in hass.data.get(DOMAIN, {}):
+            return
+        await coordinator.async_request_refresh()
+
+    def _schedule_refresh(_now) -> None:
+        hass.async_create_task(_request_startup_refresh())
+
+    for offset in retry_offsets:
+        entry.async_on_unload(
+            async_call_later(hass, grace_seconds + offset, _schedule_refresh)
+        )
 
 
 async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
