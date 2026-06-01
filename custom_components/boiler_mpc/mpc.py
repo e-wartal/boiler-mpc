@@ -758,11 +758,17 @@ class BoilerMpcController:
         if domain == "switch":
             return state.state == "on"
         if domain == "climate":
+            # Important: for climate boiler/receiver entities, hvac mode "heat"
+            # means the receiver is allowed to heat, not that the boiler relay is
+            # physically firing. Using state == "heat" caused the dashboard to
+            # show Boiler ON even when the real receiver/boiler was OFF.
+            # Prefer real action/running attributes only. If they are missing,
+            # treat the boiler as OFF rather than creating a false ON state.
             if state.attributes.get("hvac_action") == "heating":
                 return True
-            if state.attributes.get("running_state") in ("heat", "heating", "heat_state_on"):
+            if state.attributes.get("running_state") in ("heat", "heating", "heat_state_on", "on"):
                 return True
-            return state.state in ("heat", "auto")
+            return False
         return state.state == "on"
 
     async def _set_boiler_entity(self, entity_id: str, turn_on: bool, cfg: dict, blocking: bool = False) -> None:
