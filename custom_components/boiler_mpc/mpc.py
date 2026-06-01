@@ -30,12 +30,6 @@ LOW_CONFIDENCE_SAMPLES = 10
 HIGH_CONFIDENCE_SAMPLES = 50
 DEFAULT_SENSOR_STALE_SECONDS = 10800
 
-CLIMATE_BOILER_OFF_SETPOINT_C = 5.0
-CLIMATE_BOILER_MIN_HEAT_SETPOINT_C = 18.0
-CLIMATE_BOILER_MAX_HEAT_SETPOINT_C = 24.0
-CLIMATE_BOILER_TARGET_BOOST_C = 1.0
-CLIMATE_BOILER_MAX_DEFICIT_BOOST_C = 1.0
-
 
 @dataclass
 class RoomStatus:
@@ -212,6 +206,10 @@ def state_last_updated_iso(state) -> str | None:
     if state is None or state.last_updated is None:
         return None
     return state.last_updated.isoformat(timespec="seconds")
+
+
+def state_is_available(state) -> bool:
+    return state is not None and state.state not in (None, "unknown", "unavailable")
 
 
 @dataclass
@@ -471,8 +469,6 @@ class BoilerMpcController:
             reason = "OFF: no room demand"
             wanted_to_apply = False
 
-        dynamic_boiler_setpoint_c = self._dynamic_boiler_heat_setpoint(statuses) if wanted_to_apply else None
-
         startup_safety_action = None
         if not self._startup_safety_checked:
             self._startup_safety_checked = True
@@ -480,16 +476,20 @@ class BoilerMpcController:
                 # Safety-first startup sync: after Home Assistant restart/reload,
                 # the physical relay/receiver can remain ON while the new MPC
                 # instance has no memory of the previous command. When there is
-                # no verified heat demand, send an explicit OFF command even if
-                # Home Assistant currently reports the entity as OFF.
-                await self._set_boiler_entity(boiler_control, False, cfg, None, blocking=True)
-                boiler_is_on = False
-                self.last_command = False
-                self.last_change_ts = time.time() - int(cfg["min_off_seconds"])
-                startup_safety_action = "forced_off_no_demand"
-                reason = "OFF: startup safety sync, no room demand"
+                # no verified heat demand, send an explicit OFF command, but only
+                # after the boiler entity is actually available.
+                if state_is_available(boiler_state):
+                    if await self._set_boiler_entity(boiler_control, False, cfg, blocking=True):
+                        boiler_is_on = False
+                        self.last_command = False
+                        self.last_change_ts = time.time() - int(cfg["min_off_seconds"])
+                        startup_safety_action = "forced_off_no_demand"
+                        reason = "OFF: startup safety sync, no room demand"
+                else:
+                    startup_safety_action = "skipped_boiler_unavailable"
+                    reason = "OFF: startup safety sync skipped, boiler entity unavailable"
 
-        actual_after, final_reason, anti_cycle = await self._apply_boiler_state(boiler_control, wanted_to_apply, boiler_is_on, reason, cfg, dynamic_boiler_setpoint_c)
+        actual_after, final_reason, anti_cycle = await self._apply_boiler_state(boiler_control, wanted_to_apply, boiler_is_on, reason, cfg)
         if startup_safety_action:
             anti_cycle["startup_safety_action"] = startup_safety_action
             final_reason = reason
@@ -510,8 +510,6 @@ class BoilerMpcController:
             "wanted_on": wanted_on,
             "wanted_on_numeric": 1 if wanted_on else 0,
             "applied_wanted_on": wanted_to_apply,
-            "dynamic_boiler_heat_setpoint_c": dynamic_boiler_setpoint_c,
-            "climate_boiler_off_setpoint_c": CLIMATE_BOILER_OFF_SETPOINT_C,
             "reason": final_reason,
             "anti_cycle": anti_cycle,
             "startup_safety_action": self._startup_safety_action or anti_cycle.get("startup_safety_action") or "none",
@@ -684,7 +682,7 @@ class BoilerMpcController:
         except Exception:
             _LOGGER.exception("Failed to save learned Boiler MPC room rates")
 
-    async def _apply_boiler_state(self, boiler_control: str, wanted_on: bool, actual_on: bool, reason: str, cfg: dict, dynamic_boiler_setpoint_c: float | None):
+    async def _apply_boiler_state(self, boiler_control: str, wanted_on: bool, actual_on: bool, reason: str, cfg: dict):
         now_ts = time.time()
         elapsed = now_ts - self.last_change_ts if self.last_change_ts else 999999
 
@@ -732,15 +730,21 @@ class BoilerMpcController:
             state = "forced_off"
             final_reason = "OFF: max on time reached"
 
+        actual_after = actual_on
         if wanted_on != actual_on:
-            await self._set_boiler_entity(boiler_control, wanted_on, cfg, dynamic_boiler_setpoint_c)
-            self.last_command = wanted_on
-            self.last_change_ts = now_ts
-            elapsed = 0
-            min_on_remaining_s = min_on if wanted_on else 0
-            min_off_remaining_s = min_off if not wanted_on else 0
-            max_on_remaining_s = max_on if wanted_on else 0
-            next_allowed_change_ts = self.last_change_ts + (min_on if wanted_on else min_off)
+            if await self._set_boiler_entity(boiler_control, wanted_on, cfg):
+                actual_after = wanted_on
+                self.last_command = wanted_on
+                self.last_change_ts = now_ts
+                elapsed = 0
+                min_on_remaining_s = min_on if wanted_on else 0
+                min_off_remaining_s = min_off if not wanted_on else 0
+                max_on_remaining_s = max_on if wanted_on else 0
+                next_allowed_change_ts = self.last_change_ts + (min_on if wanted_on else min_off)
+            else:
+                block_reason = "boiler_unavailable"
+                state = "blocked"
+                final_reason = "Command skipped: boiler entity unavailable"
 
         anti_cycle = {
             "state": state,
@@ -759,39 +763,10 @@ class BoilerMpcController:
             "next_allowed_change_in": format_hhmmss(max(0, int(next_allowed_change_ts - now_ts))) if next_allowed_change_ts else "00:00:00",
         }
 
-        return wanted_on, final_reason, anti_cycle
-
-    def _dynamic_boiler_heat_setpoint(self, statuses: list[RoomStatus]) -> float:
-        """Calculate a safe climate setpoint for boiler receiver entities.
-
-        For climate-based boiler controls, this setpoint is only used to make
-        the receiver request heat. It should follow the room targets instead of
-        using a fixed, excessive value such as 30 °C.
-        """
-        demand_rooms = [
-            status for status in statuses
-            if status.heat_demand and status.target_c is not None and not status.sensor_stale
-        ]
-
-        if not demand_rooms:
-            return CLIMATE_BOILER_MIN_HEAT_SETPOINT_C
-
-        highest_target = max(float(status.target_c) for status in demand_rooms)
-        largest_deficit = max(
-            max(0.0, float(status.target_c) - float(status.current_c))
-            for status in demand_rooms
-            if status.current_c is not None
-        ) if any(status.current_c is not None for status in demand_rooms) else 0.0
-
-        setpoint = highest_target + CLIMATE_BOILER_TARGET_BOOST_C + min(
-            CLIMATE_BOILER_MAX_DEFICIT_BOOST_C,
-            largest_deficit * 0.5,
-        )
-        setpoint = max(CLIMATE_BOILER_MIN_HEAT_SETPOINT_C, min(CLIMATE_BOILER_MAX_HEAT_SETPOINT_C, setpoint))
-        return round(setpoint * 2.0) / 2.0
+        return actual_after, final_reason, anti_cycle
 
     def _boiler_entity_is_on(self, entity_id: str, state) -> bool:
-        if state is None:
+        if not state_is_available(state):
             return False
         domain = entity_id.split(".", 1)[0]
         if domain == "switch":
@@ -810,18 +785,30 @@ class BoilerMpcController:
             return False
         return state.state == "on"
 
-    async def _set_boiler_entity(self, entity_id: str, turn_on: bool, cfg: dict, heat_setpoint_c: float | None, blocking: bool = False) -> None:
+    async def _set_boiler_entity(self, entity_id: str, turn_on: bool, cfg: dict, blocking: bool = False) -> bool:
+        state = self.hass.states.get(entity_id)
+        if not state_is_available(state):
+            _LOGGER.debug("Skipping boiler command because %s is not available", entity_id)
+            return False
+
         domain = entity_id.split(".", 1)[0]
         if domain == "switch":
-            await self.hass.services.async_call("switch", "turn_on" if turn_on else "turn_off", {"entity_id": entity_id}, blocking=blocking)
-            return
+            await self.hass.services.async_call(
+                "switch",
+                "turn_on" if turn_on else "turn_off",
+                {"entity_id": entity_id},
+                blocking=blocking,
+            )
+            return True
+
         if domain == "climate":
             # For Hive Local Thermostat / SLR1c climate entities:
-            # - ON: set a dynamic setpoint based on active room targets
-            # - OFF: set a fixed frost-protection setpoint, then off mode
-            # This avoids the old fixed 30 °C setpoint while still making the
-            # climate receiver request heat when the MPC has verified demand.
-            setpoint = float(heat_setpoint_c if turn_on and heat_setpoint_c is not None else CLIMATE_BOILER_OFF_SETPOINT_C)
+            # - ON: set high setpoint, then heat mode
+            # - OFF: set low setpoint, then off mode
+            # Guard against startup timing where the climate entity exists in
+            # config but is still unavailable, and never send out-of-range values.
+            setpoint = float(cfg.get("boiler_heat_setpoint_c", 30.0) if turn_on else cfg.get("boiler_off_setpoint_c", 5.0))
+            setpoint = clamp(setpoint, 4.0, 35.0)
 
             await self.hass.services.async_call(
                 "climate",
@@ -839,21 +826,27 @@ class BoilerMpcController:
                 {"entity_id": entity_id, "hvac_mode": "heat" if turn_on else "off"},
                 blocking=blocking,
             )
-            return
+            return True
+
         raise ValueError(f"Unsupported boiler control entity domain: {domain}")
 
     async def _sync_room_trv_setpoints(self, cfg: dict, now: datetime) -> None:
-        """Push each room's active target into its TRV.
+        """Push each room's active target into its TRV when safe.
 
         Each room can define its own day_start/night_start.
         If missing or empty, the global schedule is used.
+        Empty, missing, or unavailable TRV climate entities are skipped. This
+        prevents Home Assistant startup warnings and avoids overwriting devices
+        the user intentionally left out of the room config.
         """
         for room in cfg.get("rooms", []):
             trv_entity = room.get("trv_entity") or None
-            if not trv_entity:
+            if not trv_entity or not trv_entity.startswith("climate."):
                 continue
 
-            if not trv_entity.startswith("climate."):
+            trv_state = self.hass.states.get(trv_entity)
+            if not state_is_available(trv_state):
+                _LOGGER.debug("Skipping TRV sync because %s is not available", trv_entity)
                 continue
 
             room_day_start = room.get("day_start") or cfg["day_start"]
@@ -861,6 +854,7 @@ class BoilerMpcController:
             room_daytime = is_daytime(now, room_day_start, room_night_start)
 
             target = float(room["day_target_c"] if room_daytime else room["night_target_c"])
+            target = clamp(target, 4.0, 35.0)
 
             await self.hass.services.async_call(
                 "climate",

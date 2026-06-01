@@ -67,6 +67,26 @@ def config_schema(defaults: dict | None = None):
             vol.Required("safety_margin_c", default=defaults.get("safety_margin_c", 0.7)): float,
             vol.Required("weather_compensation", default=defaults.get("weather_compensation", True)): bool,
             vol.Required("sync_trv_setpoints", default=defaults.get("sync_trv_setpoints", True)): bool,
+            vol.Required("boiler_heat_setpoint_c", default=float(defaults.get("boiler_heat_setpoint_c", 30.0))):
+                selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=5.0,
+                        max=35.0,
+                        step=0.5,
+                        mode=selector.NumberSelectorMode.BOX,
+                        unit_of_measurement="°C",
+                    )
+                ),
+            vol.Required("boiler_off_setpoint_c", default=float(defaults.get("boiler_off_setpoint_c", 5.0))):
+                selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=5.0,
+                        max=20.0,
+                        step=0.5,
+                        mode=selector.NumberSelectorMode.BOX,
+                        unit_of_measurement="°C",
+                    )
+                ),
         }
     )
 
